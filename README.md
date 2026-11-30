@@ -35,6 +35,7 @@ When you zoom in past continent level, adsb.lol adds richer local data every 8 s
   - Live weather from aviationweather.gov: flight conditions (VFR/MVFR/IFR/LIFR), wind, visibility, ceiling, temperature, raw METAR and TAF forecast, and a weather-impact rating
   - FAA delays for US airports: ground stops, ground delay programs, departure/arrival delays with trend, and a plain-English "why" (for weather delays, what's happening right now)
   - Live departures and arrivals boards built from ADS-B and known routes (at gate, taxiing, departed, approaching, landed, with estimated times)
+- ACARS messages for the selected aircraft (from airframes.io): time, direction, label meaning and link type (VHF, VDL2, HF, satellite), with position reports decoded into plain English
 - Weather radar overlay (Settings), from RainViewer
 - Follow mode
 - Worldwide search: press Enter to look up a callsign, registration, ICAO hex, squawk or airport
@@ -49,6 +50,7 @@ Keys: `/` focuses search, `Esc` closes the panel.
 | Worldwide positions, flight paths, past flights | [OpenSky Network](https://opensky-network.org) |
 | Detailed local ADS-B | [adsb.lol](https://adsb.lol) (falls back to [adsb.fi](https://adsb.fi)) |
 | Routes, owners | [adsbdb.com](https://www.adsbdb.com) |
+| ACARS messages | [airframes.io](https://airframes.io) |
 | Photos | [planespotters.net](https://www.planespotters.net) |
 | Basemap | CARTO Dark Matter / OpenStreetMap |
 

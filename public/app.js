@@ -611,7 +611,9 @@
     el.classList.toggle("hidden", !items.length);
     el.innerHTML = items.slice(0, 6).map((d) => {
       const info = squawkInfo(d.squawk);
-      return `<div class="emg-pill" data-hex="${d.hex.toLowerCase()}">⚠ <b>${esc(d.squawk || "EMG")}</b> ${esc(label(d))} · ${esc(info?.name || d.emergency || "Emergency")}</div>`;
+      // a squawk is what the transponder is set to, not proof of what's happening: say "code"
+      const what = info ? `${info.name.toLowerCase()} code` : `emergency: ${d.emergency || "declared"}`;
+      return `<div class="emg-pill" data-hex="${d.hex.toLowerCase()}" title="Confirmed by two sources. Tap for details.">⚠ <b>${esc(d.squawk || "EMG")}</b> ${esc(label(d))} · ${esc(what)}</div>`;
     }).join("");
   }
   $("emg-banner").addEventListener("click", (e) => {
@@ -668,7 +670,10 @@
     const mean = $("d-sqmeaning");
     if (d._emgPending) {
       mean.className = "sq-meaning warn";
-      mean.innerHTML = `<b>${esc(sq)} · ${esc(info?.name || "Emergency code")} (unconfirmed)</b>Seen only once so far. This is often a pilot dialling a new code or a decoding glitch. It becomes an alert if a second report agrees.`;
+      const why = a.src === "osky"
+        ? "Only OpenSky reports this code. No second receiver network confirms it, and the aircraft isn't broadcasting an emergency status. OpenSky sometimes misreads codes, and pilots occasionally set the wrong one."
+        : "Seen only once so far. This is often a pilot dialling a new code or a decoding glitch.";
+      mean.innerHTML = `<b>${esc(sq)} · ${esc(info?.name || "Emergency code")} (unverified)</b>${why} It becomes an alert only if a second source agrees.`;
     } else if (info || (d.emergency && d.emergency !== "none")) {
       mean.className = "sq-meaning " + (isEmg(d) ? "emg" : info?.level || "");
       mean.innerHTML = info ? `<b>${esc(sq)} · ${esc(info.name)}</b>${esc(info.desc)}` : `<b>Emergency: ${esc(d.emergency)}</b>Transponder is broadcasting an emergency status.`;
@@ -736,14 +741,104 @@
     renderProfile(a);
     renderRoute(a);
     renderHistory(a);
+    if (full) renderAcars(a);
 
     if (full) {
       loadRoute(d);
       loadPhoto(d);
       loadAircraftInfo(d);
       loadHistory(d);
+      loadAcars(d);
     }
   }
+
+
+  // ---------------------------------------------------------------- ACARS messages (airframes.io)
+  const ACARS_LABELS = {
+    _d: "Acknowledgement", Q0: "Link test", SQ: "Ground station beacon", SA: "Datalink status",
+    H1: "Avionics message (FMS / crew / printer)", "5Z": "Airline message",
+    QA: "Out: left the gate", QB: "Off: took off", QC: "On: landed", QD: "In: arrived at gate",
+    B6: "ADS-C position report", A6: "ADS-C request", AA: "ATC datalink (CPDLC)", BA: "ATC datalink (CPDLC)",
+  };
+  const ACARS_SYSTEM = new Set(["_d", "Q0", "SQ", "SA"]);
+  // best-effort decode of the common "POS" position report:
+  // POSN35368W086130,MTH01,211300,330,TAZZA,212137,COMDY,M44,242091,...
+  function decodeAcars(text) {
+    const m = /POS([NS])(\d{2})(\d{3})([EW])(\d{3})(\d{3}),([^,]*),(\d{4})\d{0,2},(\d{3}),([^,]*),(\d{4})\d{0,2},([^,]*),([MP])(\d{2}),(\d{3})(\d{3})/.exec(text || "");
+    if (!m) return null;
+    const lat = (+m[2] + +m[3] / 600) * (m[1] === "S" ? -1 : 1);
+    const lon = (+m[5] + +m[6] / 600) * (m[4] === "W" ? -1 : 1);
+    const t = (s) => `${s.slice(0, 2)}:${s.slice(2, 4)} UTC`;
+    const temp = (m[13] === "M" ? -1 : 1) * +m[14];
+    return [
+      `Position ${Math.abs(lat).toFixed(2)}°${m[1]} ${Math.abs(lon).toFixed(2)}°${m[4]}`,
+      m[7] ? `over ${m[7]} at ${t(m[8])}` : `at ${t(m[8])}`,
+      `FL${m[9]}`,
+      m[10] ? `next ${m[10]} at ${t(m[11])}${m[12] ? `, then ${m[12]}` : ""}` : null,
+      `${temp}°C outside`,
+      `wind ${+m[15]}° at ${+m[16]} kt`,
+    ].filter(Boolean).join(" · ");
+  }
+  const acarsLabel = (l) => ACARS_LABELS[l] || (/^Q[E-T]$/.test(l || "") ? "Flight event report" : `Label ${l || "?"}`);
+
+  async function loadAcars(d, force) {
+    const hex = d.hex.replace("~", "").toLowerCase();
+    const a = S.ac.get(d.hex.toLowerCase());
+    if (!a || (!force && a.acarsT && Date.now() - a.acarsT < 60000)) return;
+    a.acarsT = Date.now();
+    try {
+      a.acars = await api(`/api/acars?hex=${hex}`);
+    } catch (e) {
+      a.acars = { error: e.message, messages: [] };
+    }
+    if (S.sel === d.hex.toLowerCase()) renderAcars(a);
+  }
+
+  function renderAcars(a) {
+    const box = $("acars");
+    const j = a.acars;
+    if (!j) { box.innerHTML = `<div class="hist-note">Loading ACARS messages…</div>`; $("acars-count").textContent = ""; return; }
+    if (j.error) { box.innerHTML = `<div class="hist-note">ACARS messages unavailable right now (${esc(j.error)}).</div>`; return; }
+    const all = j.messages || [];
+    const content = all.filter((m) => (m.text || m.data) && !ACARS_SYSTEM.has(m.label));
+    const list = S.acarsAll ? all : content;
+    $("acars-count").textContent = all.length ? `· ${content.length} with content` : "";
+    if (!all.length) {
+      box.innerHTML = `<div class="hist-note">${j.found === false ? "This aircraft isn't in the ACARS network's database." : "No ACARS messages heard from this aircraft's latest flight."} Many aircraft (especially private and military) don't use ACARS, and coverage depends on volunteer receivers.</div>`;
+      return;
+    }
+    const fl = (j.flights || [])[0];
+    const head = fl ? `<div class="ac-flight">Flight <b>${esc(fl.flight || "—")}</b> · ${esc(fl.status || "")} · first heard ${hhmm(Date.parse(fl.first))}</div>` : "";
+    const rows = list.slice(0, 80).map((m) => {
+      const t = m.t ? Date.parse(m.t) : null;
+      const body = m.text || m.data || "";
+      return `<div class="ac-msg ${ACARS_SYSTEM.has(m.label) || !body ? "sys" : ""}">
+        <div class="ac-top">
+          <span class="ac-time">${t ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—"}</span>
+          <span class="ac-dir ${m.dir}" title="${m.dir === "down" ? "Sent by the aircraft" : "Sent to the aircraft"}">${m.dir === "down" ? "↑ from aircraft" : "↓ to aircraft"}</span>
+          <span class="ac-src">${esc(m.src)}</span>
+        </div>
+        <div class="ac-label"><span class="tag sq">${esc(m.label || "—")}</span> ${esc(acarsLabel(m.label))}</div>
+        ${decodeAcars(body) ? `<div class="ac-decoded">${esc(decodeAcars(body))}</div>` : ""}
+        ${body ? `<pre class="ac-text">${esc(body)}</pre>` : ""}
+      </div>`;
+    }).join("");
+    const hidden = all.length - content.length;
+    box.innerHTML = `${head}
+      <label class="ac-toggle"><input type="checkbox" class="switch" id="acars-all" ${S.acarsAll ? "checked" : ""}/> Show system messages (${hidden} acknowledgements, link tests and status)</label>
+      ${list.length ? `<div class="ac-list">${rows}</div>` : `<div class="hist-note">No messages with content yet. Turn on system messages to see link activity.</div>`}
+      <div class="hist-note small">Raw ACARS datalink messages, received by volunteer stations and shared via airframes.io. Most are machine-to-machine and only partly readable.</div>`;
+  }
+  $("acars").addEventListener("change", (e) => {
+    if (e.target.id !== "acars-all") return;
+    S.acarsAll = e.target.checked;
+    const a = S.ac.get(S.sel);
+    if (a) renderAcars(a);
+  });
+  $("acars").addEventListener("click", (e) => {
+    const pre = e.target.closest(".ac-text");
+    if (pre) pre.classList.toggle("open");
+  });
 
   // ---------------------------------------------------------------- flight history
   const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

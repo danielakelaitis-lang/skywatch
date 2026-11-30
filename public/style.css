@@ -312,3 +312,22 @@ body.has-detail .attrib { right: 406px; }
 .st-chip.muted { color: var(--muted); }
 .hist-note.small { margin-top: 8px; font-size: 11px; }
 .apt-row .apt-ic { width: 6px; color: var(--accent-2); font-size: 12px; }
+
+/* ---------- ACARS ---------- */
+.ac-flight { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.ac-flight b { color: var(--text); font-family: var(--mono); }
+.ac-toggle { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); margin-bottom: 8px; cursor: pointer; }
+.ac-list { display: flex; flex-direction: column; gap: 6px; max-height: 460px; overflow-y: auto; padding-right: 2px; }
+.ac-msg { padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: rgba(18,21,28,.96); }
+.ac-msg.sys { opacity: .6; }
+.ac-top { display: flex; align-items: center; gap: 8px; font-size: 11px; }
+.ac-time { font-family: var(--mono); color: var(--text); }
+.ac-dir { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; }
+.ac-dir.down { color: var(--accent-2); background: rgba(77,163,255,.12); }
+.ac-dir.up { color: var(--ok); background: rgba(61,220,151,.12); }
+.ac-src { margin-left: auto; color: var(--faint); font-size: 10.5px; }
+.ac-label { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+.ac-text { margin: 6px 0 0; padding: 7px 8px; border-radius: 7px; background: rgba(255,255,255,.04); font: 11px/1.45 var(--mono);
+  color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 6.4em; overflow: hidden; cursor: pointer; position: relative; }
+.ac-text.open { max-height: none; }
+.ac-decoded { font-size: 11.5px; color: var(--accent-2); margin-top: 5px; line-height: 1.4; }

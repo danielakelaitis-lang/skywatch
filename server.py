@@ -207,41 +207,34 @@ def compact_states(raw):
 
 EMG_SQUAWKS = {"7500", "7600", "7700"}
 EMG_STATUS = {"general", "nordo", "unlawful", "downed"}
-_emg_prev = {}
 
 
 def confirm_emergencies(rows):
-    """OpenSky squawks are sometimes mis-decoded, and pilots dial through 7xxx codes.
-    Only flag an emergency (row[13] = 1) when a second source agrees or it persists
-    across two world snapshots. If adsb.lol sees a different code, use that one."""
-    global _emg_prev
-    streak, checks = {}, 0
+    """OpenSky reads squawk codes from radar replies that carry no checksum, so a wrong
+    7500/7600/7700 can repeat snapshot after snapshot. Only flag an emergency
+    (row[13] = 1) when an independent source agrees: adsb.lol reports the same code, or
+    the aircraft's own ADS-B emergency status is set. If adsb.lol reports a different
+    code, use that one. Otherwise row[13] = 0 and the client shows it as unverified."""
+    checks = 0
     for r in rows:
         flag = 0
-        if r[8] in EMG_SQUAWKS:
-            key = (r[0], r[8])
-            n = _emg_prev.get(key, 0) + 1
-            streak[key] = n
-            ok = n >= 2
-            if checks < 15:
-                checks += 1
-                s, b, _ = cached_fetch("find/hex/" + r[0], 60, lambda h=r[0]: adsb_get("/hex/" + h))
-                if s == 200:
-                    try:
-                        j = json.loads(b)
-                        ac = j.get("ac") or j.get("aircraft") or []
-                    except Exception:
-                        ac = []
-                    if ac:
-                        sq, em = ac[0].get("squawk"), ac[0].get("emergency")
-                        if em in EMG_STATUS or sq == r[8]:
-                            ok = True
-                        elif sq:
-                            ok = False
-                            r[8] = sq  # second source disagrees: false alarm
-            flag = 1 if ok else 0
+        if r[8] in EMG_SQUAWKS and checks < 20:
+            checks += 1
+            s, b, _ = cached_fetch("find/hex/" + r[0], 60, lambda h=r[0]: adsb_get("/hex/" + h))
+            ac = []
+            if s == 200:
+                try:
+                    j = json.loads(b)
+                    ac = j.get("ac") or j.get("aircraft") or []
+                except Exception:
+                    ac = []
+            if ac:
+                sq, em = ac[0].get("squawk"), ac[0].get("emergency")
+                if em in EMG_STATUS or sq == r[8]:
+                    flag = 1
+                elif sq:
+                    r[8] = sq  # second source disagrees: false alarm
         r.append(flag)
-    _emg_prev = streak
 
 
 def global_ttl():
@@ -487,6 +480,103 @@ def airport_info(code):
             "faa": faa, "faa_covered": a["country"] == "US"}
 
 
+# ---------------------------------------------------------------- ACARS messages (airframes.io, free, 60 req/min)
+AIRFRAMES = "https://api.airframes.io"
+_acars = {"flights": {}, "lock": threading.Lock(), "remaining": None}
+
+
+def airframes_get(path, timeout=20):
+    req = urllib.request.Request(AIRFRAMES + path, headers={"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            _acars["remaining"] = r.headers.get("x-ratelimit-remaining")
+            body = r.read()
+            if r.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            return r.status, body
+    except urllib.error.HTTPError as e:
+        return e.code, b"{}"
+    except Exception as e:
+        return 502, json.dumps({"error": str(e)}).encode()
+
+
+def _src_name(m):
+    t = (m.get("sourceType") or "").lower()
+    if "hfdl" in t:
+        return "HF"
+    if "vdl" in t:
+        return "VDL2"
+    if "aero" in t or "sat" in t or "iridium" in t or "inmarsat" in t:
+        return "Satellite"
+    return "VHF"
+
+
+def acars_for(hexcode):
+    hexcode = hexcode.upper()
+    # 1) airframe id for this transponder code (rarely changes)
+    s, b, _ = cached_fetch("af-id" + hexcode, 86400, lambda: airframes_get(f"/airframes/icao/{hexcode}"))
+    if s == 404:
+        return {"found": False, "messages": []}
+    if s != 200:
+        return {"error": f"airframes.io HTTP {s}", "messages": []}
+    af = json.loads(b)
+    afid = af.get("id")
+    if not afid:
+        return {"found": False, "messages": []}
+    # 2) latest flights for that airframe (the full list is large, so keep only the newest few)
+    now = time.time()
+    with _acars["lock"]:
+        hit = _acars["flights"].get(afid)
+    if not hit or now - hit[0] > 240:
+        s, b = airframes_get(f"/airframes/{afid}", 30)
+        if s == 200:
+            fl = sorted(json.loads(b).get("flights") or [], key=lambda f: f.get("createdAt") or "")[-3:]
+            hit = (now, fl)
+            with _acars["lock"]:
+                _acars["flights"][afid] = hit
+                if len(_acars["flights"]) > 500:
+                    _acars["flights"].pop(next(iter(_acars["flights"])))
+        elif not hit:
+            return {"error": f"airframes.io HTTP {s}", "messages": []}
+    flights = hit[1]
+    if not flights:
+        return {"found": True, "airframe": {"tail": af.get("tail"), "type": af.get("icaoType")}, "messages": []}
+    # 3) messages for the latest flight (plus the one before if the latest has little)
+    out, shown = [], []
+    for f in reversed(flights):
+        fid = f["id"]
+        s, b, _ = cached_fetch("af-flight" + str(fid), 60, lambda fid=fid: airframes_get(f"/flights/{fid}", 25))
+        if s != 200:
+            continue
+        j = json.loads(b)
+        shown.append({"flight": j.get("flight") or j.get("flightIcao"), "status": j.get("status"),
+                      "first": j.get("createdAt"), "last": j.get("updatedAt"), "count": j.get("messagesCount")})
+        for m in j.get("messages") or []:
+            frm = (m.get("fromHex") or "").upper()
+            direction = "down" if m.get("messageNumber") or frm == hexcode else "up"
+            out.append({
+                "t": m.get("timestamp"), "label": m.get("label"), "text": (m.get("text") or "").strip(),
+                "data": (m.get("data") or "").strip() if isinstance(m.get("data"), str) else None,
+                "flight": m.get("flightNumber"), "src": _src_name(m), "dir": direction,
+                "freq": m.get("frequency"), "block": m.get("blockId"), "msgno": m.get("messageNumber"),
+            })
+        if len(out) >= 25:
+            break
+    # the same message is often heard by several ground stations: keep one copy
+    out.sort(key=lambda m: m["t"] or "")
+    seen, uniq = {}, []
+    for m in out:
+        m["text"] = m["text"].replace(chr(13) + chr(10), chr(10)).replace(chr(13), chr(10))
+        key = (m["label"], m["msgno"], m["text"]) if m["msgno"] else (m["label"], m["text"], (m["t"] or "")[:16])
+        if key in seen:
+            continue
+        seen[key] = True
+        uniq.append(m)
+    out = sorted(uniq, key=lambda m: m["t"] or "", reverse=True)
+    return {"found": True, "airframe": {"tail": af.get("tail"), "type": af.get("icaoType")},
+            "flights": shown, "messages": out[:300]}
+
+
 def num(v, lo, hi, default):
     try:
         f = float(v)
@@ -584,6 +674,13 @@ class Handler(SimpleHTTPRequestHandler):
 
         if name == "airport-search":
             return self.send_json(200, json.dumps(search_airports(q.get("q", ""))).encode())
+
+        if name == "acars":
+            hx = q.get("hex", "").strip().lower().lstrip("~")
+            if not re.match(r"^[0-9a-f]{6}$", hx):
+                return self.send_json(400, b'{"error":"bad hex"}')
+            s, b, c = cached_fetch("acars" + hx, 45, lambda: (200, json.dumps(acars_for(hx)).encode()))
+            return self.send_json(s, b, c)
 
         if name == "radar":
             s, b, c = cached_fetch("radar", 300, lambda: http_get("https://api.rainviewer.com/public/weather-maps.json", 15))

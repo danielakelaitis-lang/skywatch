@@ -19,7 +19,7 @@
     sort: "alt",
     tab: "view",
     results: [],
-    settings: Object.assign({ labels: true, airports: true, legend: true },
+    settings: Object.assign({ labels: true, airports: true, legend: true, radar: false },
       JSON.parse(localStorage.getItem("skywatch.settings") || "{}")),
     query: "",
     routeCache: new Map(),
@@ -178,6 +178,19 @@
   });
 
   const empty = { type: "FeatureCollection", features: [] };
+  map.on("style.load", () => {
+    map.setProjection({ type: "globe" });
+    map.setSky({
+      "sky-color": "#0b0d12",
+      "horizon-color": "#1a2a44",
+      "fog-color": "#0b0d12",
+      "sky-horizon-blend": 0.6,
+      "horizon-fog-blend": 0.6,
+      "fog-ground-blend": 0.9,
+      "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 5, 1, 7, 0],
+    });
+  });
+
   map.on("load", () => {
     // tone the basemap down a touch so aircraft pop
     for (const l of map.getStyle().layers) {
@@ -186,6 +199,7 @@
       }
     }
     SkyAirports.install(map, { visible: S.settings.airports });
+    if (S.settings.radar) refreshRadar();
     map.addSource("route", { type: "geojson", data: empty });
     map.addSource("trail", { type: "geojson", data: empty, lineMetrics: false });
     map.addSource("aircraft", { type: "geojson", data: empty });
@@ -350,8 +364,13 @@
       const r = await fetch("/api/global");
       S.oskyRemaining = r.headers.get("X-OpenSky-Remaining");
       S.oskyAuth = r.headers.get("X-OpenSky-Auth") === "1";
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      if (!r.ok) {
+        let why = `HTTP ${r.status}`;
+        try { why = (await r.json()).error || why; } catch {}
+        throw new Error(why);
+      }
       const j = await r.json();
+      S.worldOk = true;
       if (j.now === S.globalNow) return;
       S.globalNow = j.now;
       const snap = j.now * 1000;
@@ -366,7 +385,12 @@
       setStatus(true);
       afterData();
     } catch (e) {
+      console.warn("World feed unavailable:", e.message);
       if (!S.ac.size) setStatus(false, e.message);
+      if (!S.worldOk && !S.worldWarned) {
+        S.worldWarned = true;
+        toast("Worldwide aircraft couldn't load right now. Showing nearby aircraft only; retrying every 20 s.", 8000);
+      }
     }
   }
 
@@ -416,7 +440,7 @@
 
   // padded viewport test that copes with the antimeridian
   function viewTester(pad = 0.25) {
-    if (map.getZoom() < 2.2) return () => true;
+    if (map.getZoom() < 3.5) return () => true;
     const b = map.getBounds();
     const w = b.getWest(), e = b.getEast(), sLat = b.getSouth(), nLat = b.getNorth();
     const px = (e - w) * pad, py = (nLat - sLat) * pad;
@@ -538,8 +562,12 @@
     let rows, foot;
     if (S.tab === "results") {
       rows = S.results.map((d) => ({ hex: d.hex.toLowerCase(), d }));
-      list.innerHTML = rows.length ? rows.map((r) => rowHtml(r.hex, r.d)).join("")
-        : `<div class="empty">Press <b>Enter</b> in the search bar to look up any aircraft worldwide by callsign, registration, ICAO hex or 4-digit squawk.</div>`;
+      const apts = (S.aptResults || []).map((a) => `<div class="row apt-row" data-apt="${esc(a.icao)}">
+          <div class="apt-ic">✈</div>
+          <div><div class="cs">${esc(a.iata || a.icao)} <span class="tag sq">${esc(a.icao)}</span></div><div class="sub">${esc(a.name)}</div></div>
+          <div class="num"><div class="spd">${esc(a.city || "")}</div><div class="spd">${esc(a.country || "")}</div></div></div>`).join("");
+      list.innerHTML = rows.length || apts ? apts + rows.map((r) => rowHtml(r.hex, r.d)).join("")
+        : `<div class="empty">Press <b>Enter</b> in the search bar to look up any aircraft worldwide by callsign, registration, ICAO hex or 4-digit squawk, or an airport by code or name.</div>`;
       foot = `${rows.length} result${rows.length === 1 ? "" : "s"} worldwide`;
     } else {
       rows = sortedVisible();
@@ -560,16 +588,13 @@
     $("st-mil").textContent = mil;
     $("st-emg").textContent = emg;
     $("st-emg-wrap").classList.toggle("on", emg > 0);
-    const meta = [
-      map.getZoom() >= 4.5 && S.source ? `${S.source}${S.rate ? ` ${S.rate}` : ""}` : null,
-      S.oskyRemaining ? `OpenSky ${S.oskyRemaining}` : "OpenSky",
-    ].filter(Boolean).join(" · ");
-    $("list-foot").innerHTML = `<span>${foot}</span><span>${esc(meta)}</span>`;
+    $("list-foot").innerHTML = `<span>${foot}</span>`;
   }
 
   $("list").addEventListener("click", (e) => {
     const row = e.target.closest(".row");
     if (!row) return;
+    if (row.dataset.apt) return openAirport(row.dataset.apt, { fly: true });
     const hex = row.dataset.hex;
     if (S.tab === "results") {
       const d = S.results.find((x) => x.hex.toLowerCase() === hex);
@@ -598,7 +623,8 @@
   // ---------------------------------------------------------------- selection + details
   function select(hex, fly = false) {
     S.sel = hex;
-    document.body.classList.toggle("has-detail", !!hex);
+    if (hex && typeof AP !== "undefined" && AP.code) closeAirport();
+    document.body.classList.toggle("has-detail", !!hex || (typeof AP !== "undefined" && !!AP.code));
     $("detail").classList.toggle("hidden", !hex);
     if (!hex) { setFollow(false); clearSelectionLayers(); animate(); renderList(); return; }
     const a = S.ac.get(hex);
@@ -895,8 +921,12 @@
   function renderRoute(a) {
     const d = a.d;
     const rt = S.routeCache.get(callsign(d));
-    const airline = rt?.airline?.name;
-    $("d-airline").textContent = [airline, d.t && (d.desc || d.t)].filter(Boolean).join(" · ") || (isMil(d) ? "Military" : "Private / unknown operator");
+    const ex = S.acftCache.get(d.hex);
+    // "UNITED STATES AIR FORCE" -> "United States Air Force"
+    const tidy = (s) => (s && s === s.toUpperCase() ? s.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()) : s);
+    const operator = rt?.airline?.name || tidy(d.ownOp || ex?.registered_owner) || (isMil(d) ? "Military" : null);
+    const model = d.desc || (ex ? `${ex.manufacturer || ""} ${ex.type || ""}`.trim() : "") || d.t;
+    $("d-airline").textContent = [operator, tidy(model)].filter(Boolean).join(" · ") || "Private / unknown operator";
     const box = {
       oc: $("r-o-code"), ocity: $("r-o-city"), dc: $("r-d-code"), dcity: $("r-d-city"), fill: $("r-fill"), plane: $("r-plane"), meta: $("r-meta"),
     };
@@ -981,6 +1011,290 @@
     } catch {}
   }
 
+  // ---------------------------------------------------------------- airport panel: weather, delays, live boards
+  const AP = { code: null, info: null, traffic: null, tab: "dep", timer: null };
+
+  const WX_WORDS = {
+    TS: "thunderstorm", SH: "showers", FZ: "freezing", BL: "blowing", DR: "drifting", MI: "shallow", BC: "patches of", PR: "partial",
+    DZ: "drizzle", RA: "rain", SN: "snow", SG: "snow grains", IC: "ice crystals", PL: "ice pellets", GR: "hail", GS: "small hail",
+    UP: "precipitation", BR: "mist", FG: "fog", FU: "smoke", VA: "volcanic ash", DU: "dust", SA: "sand", HZ: "haze",
+    PY: "spray", PO: "dust whirls", SQ: "squalls", FC: "funnel cloud", SS: "sandstorm", DS: "duststorm",
+  };
+  function decodeWx(str) {
+    if (!str) return [];
+    return str.split(/\s+/).map((tok) => {
+      let t = tok, pre = "";
+      if (t.startsWith("+")) { pre = "heavy "; t = t.slice(1); }
+      else if (t.startsWith("-")) { pre = "light "; t = t.slice(1); }
+      let near = false;
+      if (t.startsWith("VC")) { near = true; t = t.slice(2); }
+      const words = (t.match(/.{2}/g) || []).map((c) => WX_WORDS[c] || c);
+      if (words[0] === "thunderstorm" && words.length > 1) words.splice(0, 1, "thunderstorm with");
+      const txt = (pre + words.join(" ")).trim();
+      return near ? `${txt} nearby` : txt;
+    }).filter(Boolean);
+  }
+  const COVER = { FEW: "Few clouds", SCT: "Scattered clouds", BKN: "Broken clouds", OVC: "Overcast", VV: "Sky obscured", CLR: "Clear", SKC: "Clear", CAVOK: "Clear" };
+  const FLTCAT = {
+    VFR: ["Good conditions", "Visual flight rules: clear enough to fly by sight."],
+    MVFR: ["Marginal", "Marginal visual: lower clouds or haze, still mostly fine."],
+    IFR: ["Poor visibility", "Instrument flight rules: low clouds or poor visibility. Flights land using instruments."],
+    LIFR: ["Very poor visibility", "Low instrument conditions: very low clouds or fog. Arrival rates are reduced."],
+  };
+  const ceilingOf = (m) => {
+    const c = (m?.clouds || []).filter((c) => ["BKN", "OVC", "VV"].includes(c.cover)).map((c) => c.base).filter((b) => b != null);
+    return c.length ? Math.min(...c) : null;
+  };
+  const visNum = (v) => (v == null ? null : typeof v === "number" ? v : parseFloat(String(v).replace("+", "")));
+
+  // what in the current weather is slowing things down
+  function weatherHazards(m) {
+    if (!m) return [];
+    const hz = [], wx = m.wxString || "", ceil = ceilingOf(m), vis = visNum(m.visib);
+    if (/TS/.test(wx)) hz.push({ k: "storm", sev: 3, t: "thunderstorms" });
+    if (/FZ|PL|IC|GR/.test(wx)) hz.push({ k: "ice", sev: 3, t: "freezing precipitation / ice" });
+    else if (/SN|SG/.test(wx)) hz.push({ k: "snow", sev: /\+SN/.test(wx) ? 3 : 2, t: `${/\+SN/.test(wx) ? "heavy " : ""}snow` });
+    if (/\+(RA|SHRA)/.test(wx)) hz.push({ k: "rain", sev: 2, t: "heavy rain" });
+    if (m.wgst >= 25 || m.wspd >= 20) hz.push({ k: "wind", sev: m.wgst >= 35 || m.wspd >= 30 ? 3 : 2, t: m.wgst ? `gusts to ${m.wgst} kt` : `winds of ${m.wspd} kt` });
+    if (ceil != null && ceil < 1000) hz.push({ k: "ceiling", sev: ceil < 500 ? 3 : 2, t: `low clouds at ${ceil.toLocaleString()} ft` });
+    if (vis != null && vis < 3) hz.push({ k: "vis", sev: vis < 1 ? 3 : 2, t: `${vis} mi visibility${/FG/.test(wx) ? " in fog" : /BR/.test(wx) ? " in mist" : ""}` });
+    return hz;
+  }
+  function weatherImpact(m) {
+    const hz = weatherHazards(m);
+    const top = Math.max(0, ...hz.map((h) => h.sev), m?.fltCat === "LIFR" ? 3 : m?.fltCat === "IFR" ? 2 : 0);
+    return { level: top >= 3 ? "High" : top === 2 ? "Moderate" : "Low", cls: top >= 3 ? "bad" : top === 2 ? "warn" : "good", hz };
+  }
+  const WHY = {
+    wind: "Strong or gusty winds limit which runways can be used, so fewer planes can take off and land each hour.",
+    storm: "Lightning stops ramp crews working and storms block departure and arrival routes.",
+    ceiling: "With low clouds, planes must be spaced farther apart on approach, which cuts the arrival rate.",
+    vis: "In low visibility, controllers add extra spacing between flights on the ground and in the air.",
+    snow: "Runways need plowing and every departure needs de-icing, which slows everything down.",
+    ice: "Runways need treating and every departure needs de-icing, which slows everything down.",
+    rain: "Heavy rain reduces visibility and braking on runways, so spacing between flights goes up.",
+  };
+  function explainReason(raw) {
+    const l = (raw || "").toLowerCase();
+    if (/wx|weather|thunder|\bts\b|wind|ceiling|cig|fog|snow|ice|visib|rain|storm/.test(l)) {
+      const k = /thunder|\bts\b|storm/.test(l) ? "storm" : /wind/.test(l) ? "wind" : /ceiling|cig|low cloud/.test(l) ? "ceiling"
+        : /fog|visib/.test(l) ? "vis" : /snow/.test(l) ? "snow" : /ice/.test(l) ? "ice" : /rain/.test(l) ? "rain" : null;
+      const name = { storm: "thunderstorms", wind: "strong winds", ceiling: "low clouds", vis: "low visibility", snow: "snow", ice: "ice", rain: "heavy rain" }[k] || "weather";
+      return { cat: "Weather", k, text: `Weather: ${name}` };
+    }
+    if (/vol|demand/.test(l)) return { cat: "Volume", text: "Traffic volume: more flights than the airport can handle right now" };
+    if (/rwy|runway/.test(l)) return { cat: "Runway", text: "Runway closure or construction" };
+    if (/equip|\beq\b|eq:/.test(l)) return { cat: "Equipment", text: "Equipment outage" };
+    if (/staff/.test(l)) return { cat: "Staffing", text: "Air traffic control staffing" };
+    if (/tm init|mit|tmi/.test(l)) return { cat: "Traffic management", text: "Traffic management: flights are being spaced out" };
+    return { cat: "Other", text: raw || "Reason not given" };
+  }
+  const DELAY_TITLE = {
+    ground_stop: "Ground stop", ground_delay: "Ground delay program", departure_delay: "Departure delays",
+    arrival_delay: "Arrival delays", closure: "Airport closed",
+  };
+  const DELAY_DESC = {
+    ground_stop: "Flights heading here are being held at their departure airports.",
+    ground_delay: "Inbound flights are given later departure times to space out arrivals.",
+    closure: "The airport is closed to traffic.",
+  };
+  const shortDur = (s) => (s || "").replace(/ hours?/, "h").replace(/ minutes?/, "m").replace(" and ", " ");
+
+  function delayCard(it, m) {
+    const why = explainReason(it.reason);
+    const nums = it.type === "ground_delay" ? `avg ${shortDur(it.avg)} · max ${shortDur(it.max)}`
+      : it.type === "ground_stop" ? (it.until ? `until ${esc(it.until)}` : "")
+      : it.type === "closure" ? (it.reopen ? `reopens ${esc(it.reopen)}` : "")
+      : `${shortDur(it.min)} – ${shortDur(it.max)}`;
+    const trend = it.trend ? `<span class="trend ${/incr/i.test(it.trend) ? "up" : "down"}">${/incr/i.test(it.trend) ? "▲ increasing" : "▼ decreasing"}</span>` : "";
+    let detail = DELAY_DESC[it.type] ? `<div class="dl-desc">${DELAY_DESC[it.type]}</div>` : "";
+    if (why.cat === "Weather") {
+      const hz = weatherHazards(m);
+      const now = hz.length ? `Right now: ${hz.map((h) => h.t).join(", ")}${m?.fltCat ? ` (${m.fltCat})` : ""}.` : m ? `Current report: ${m.fltCat || "conditions"} ${decodeWx(m.wxString).join(", ")}`.trim() + "." : "";
+      detail += `<div class="dl-why"><b>Why:</b> ${esc(WHY[why.k] || "Weather is reducing how many flights the airport can handle.")} ${esc(now)}</div>`;
+    } else {
+      detail += `<div class="dl-why"><b>Why:</b> ${esc(why.text)}.</div>`;
+    }
+    const sev = it.type === "ground_stop" || it.type === "closure" ? "bad" : "warn";
+    return `<div class="dl-card ${sev}">
+      <div class="dl-top"><span class="dl-title">${DELAY_TITLE[it.type] || "Delay"}</span><span class="dl-nums">${nums}</span></div>
+      <div class="dl-cat">${esc(why.text)} ${trend}</div>${detail}
+      ${it.reason ? `<div class="dl-raw">FAA code: ${esc(it.reason)}</div>` : ""}
+    </div>`;
+  }
+
+  function renderAirport() {
+    const el = $("apt-body");
+    const j = AP.info;
+    if (!j) { el.innerHTML = `<div class="empty">Loading airport…</div>`; return; }
+    const a = j.airport, m = j.metar, imp = weatherImpact(m);
+    $("apt-code").textContent = a.iata || a.icao;
+    $("apt-codes").textContent = [a.icao, a.faa && a.faa !== a.iata ? `FAA ${a.faa}` : null].filter(Boolean).join(" · ");
+    $("apt-name").textContent = a.name;
+    $("apt-city").textContent = [a.city, a.country].filter(Boolean).join(", ");
+
+    // status chip
+    const faa = j.faa || [];
+    const worst = faa.find((x) => x.type === "closure") || faa.find((x) => x.type === "ground_stop") || faa.find((x) => x.type === "ground_delay") || faa[0];
+    const chip = $("apt-status");
+    if (!j.faa_covered) { chip.className = "apt-chip muted"; chip.textContent = "Delay programs: US airports only"; }
+    else if (j.faa == null) { chip.className = "apt-chip muted"; chip.textContent = "FAA status unavailable"; }
+    else if (!worst) { chip.className = "apt-chip good"; chip.textContent = "No FAA delays reported"; }
+    else { chip.className = `apt-chip ${worst.type === "ground_stop" || worst.type === "closure" ? "bad" : "warn"}`; chip.textContent = DELAY_TITLE[worst.type]; }
+
+    // weather
+    let wx = `<div class="hist-note">No weather report available for ${esc(a.icao)}.</div>`;
+    if (m) {
+      const cat = FLTCAT[m.fltCat] || ["", ""];
+      const cond = [...decodeWx(m.wxString)];
+      const top = (m.clouds || [])[0];
+      if (!cond.length) cond.push(top ? `${COVER[top.cover] || top.cover}${top.base ? ` at ${top.base.toLocaleString()} ft` : ""}` : COVER[m.cover] || "Clear");
+      const ceil = ceilingOf(m);
+      const tF = m.temp != null ? Math.round(m.temp * 9 / 5 + 32) : null;
+      const wind = m.wspd == null ? "—" : m.wspd === 0 ? "Calm" : `${m.wdir === "VRB" ? "Variable" : `${m.wdir}°`} ${m.wspd} kt${m.wgst ? `, gusts ${m.wgst}` : ""}`;
+      const ago = m.obsTime ? Math.round((Date.now() / 1000 - m.obsTime) / 60) : null;
+      wx = `<div class="wx-head">
+          <div class="fltcat ${esc(m.fltCat || "")}">${esc(m.fltCat || "—")}</div>
+          <div><div class="wx-cond">${esc(cond.map((c, i) => (i ? c : c[0].toUpperCase() + c.slice(1))).join(", "))}</div>
+          <div class="wx-sub">${esc(cat[1])}</div></div>
+          <div class="wx-temp">${m.temp != null ? `${Math.round(m.temp)}°C` : "—"}<small>${tF != null ? `${tF}°F` : ""}</small></div>
+        </div>
+        <div class="grid">
+          ${cell("Wind", esc(wind), "wide2")}
+          ${cell("Visibility", m.visib != null ? `${esc(m.visib)} <small>mi</small>` : "—")}
+          ${cell("Ceiling", ceil != null ? `${ceil.toLocaleString()} <small>ft</small>` : "None")}
+          ${cell("Dew point", m.dewp != null ? `${Math.round(m.dewp)}°C` : "—")}
+          ${cell("Pressure", m.altim != null ? `${(m.altim * 0.02953).toFixed(2)} <small>inHg</small>` : "—")}
+          ${cell("Observed", ago != null ? `${ago} min ago` : "—", "wide")}
+        </div>
+        <div class="impact ${imp.cls}"><b>Weather impact: ${imp.level}</b>${imp.hz.length ? ` · ${esc(imp.hz.map((h) => h.t).join(", "))}` : " · nothing slowing flights down"}</div>
+        <details class="raw"><summary>Raw report (METAR)</summary><code>${esc(m.rawOb)}</code></details>
+        ${j.taf?.raw ? `<details class="raw"><summary>Forecast (TAF)</summary><code>${esc(j.taf.raw)}</code></details>` : ""}`;
+    }
+
+    // delays
+    let delays;
+    if (!j.faa_covered) delays = `<div class="hist-note">The FAA only publishes delay programs for US airports. The weather impact above estimates how conditions are affecting flights here.</div>`;
+    else if (j.faa == null) delays = `<div class="hist-note">FAA status couldn't be loaded right now.</div>`;
+    else if (!faa.length) delays = `<div class="dl-card good"><div class="dl-top"><span class="dl-title">Operating normally</span></div><div class="dl-desc">No ground stops, delay programs or closures reported by the FAA.</div></div>`;
+    else delays = faa.map((it) => delayCard(it, m)).join("");
+
+    // live boards
+    const t = AP.traffic;
+    const list = t ? (AP.tab === "dep" ? t.departures : t.arrivals) : null;
+    let board;
+    if (!t) board = `<div class="hist-note">Loading live traffic…</div>`;
+    else if (t.error) board = `<div class="hist-note">Live traffic unavailable: ${esc(t.error)}.</div>`;
+    else if (!list.length) board = `<div class="hist-note">No ${AP.tab === "dep" ? "departures" : "arrivals"} tracked right now.</div>`;
+    else board = `<div class="board">${list.slice(0, 40).map((f) => {
+      const time = f.minutes == null ? "" : f.status === "Departed" ? `${f.minutes} min ago` : `ETA ${f.minutes} min`;
+      const stCls = { "At gate": "muted", Taxiing: "warn", Departed: "good", Landed: "good", Approaching: "warn", "En route": "info" }[f.status] || "";
+      return `<div class="bd-row" data-hex="${esc(f.hex)}">
+        <div><div class="bd-cs">${esc(f.callsign)}</div><div class="bd-al">${esc(f.airline || "")}</div></div>
+        <div><div class="bd-ap">${AP.tab === "dep" ? "→" : "←"} ${esc(f.other?.code || "—")}</div><div class="bd-city">${esc(f.other?.city || "")}</div></div>
+        <div class="bd-st"><span class="st-chip ${stCls}">${esc(f.status)}</span><div class="bd-t">${esc(time)}</div></div>
+      </div>`;
+    }).join("")}</div>`;
+
+    el.innerHTML = `
+      <div class="section-title">Weather</div>${wx}
+      <div class="section-title">Delays &amp; status</div>${delays}
+      <div class="section-title">Live departures &amp; arrivals</div>
+      <div class="tabs apt-tabs">
+        <button class="tab ${AP.tab === "dep" ? "active" : ""}" data-aptab="dep">Departures${t && !t.error ? ` · ${t.departures.length}` : ""}</button>
+        <button class="tab ${AP.tab === "arr" ? "active" : ""}" data-aptab="arr">Arrivals${t && !t.error ? ` · ${t.arrivals.length}` : ""}</button>
+      </div>
+      ${board}
+      <div class="hist-note small">Live from ADS-B within ${t?.radius_nm || 250} nm, matched to known routes. Times are estimates from distance and speed. Scheduled times and cancellations aren't included.</div>`;
+  }
+
+  async function loadAirport(code) {
+    try {
+      const r = await fetch(`/api/airport?code=${encodeURIComponent(code)}`);
+      if (!r.ok) throw new Error(r.status === 404 ? "Unknown airport" : `HTTP ${r.status}`);
+      const j = await r.json();
+      if (AP.code !== code) return;
+      AP.info = j;
+      renderAirport();
+    } catch (e) {
+      if (AP.code === code) $("apt-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    }
+    try {
+      const t = await (await fetch(`/api/airport-traffic?code=${encodeURIComponent(code)}`)).json();
+      if (AP.code !== code) return;
+      AP.traffic = t;
+      renderAirport();
+    } catch {}
+  }
+
+  function openAirport(code, { fly = false } = {}) {
+    if (!code) return;
+    if (S.sel) select(null);
+    AP.code = code; AP.info = null; AP.traffic = null;
+    $("apt-code").textContent = code; $("apt-codes").textContent = ""; $("apt-name").textContent = ""; $("apt-city").textContent = "";
+    $("apt-status").className = "apt-chip muted"; $("apt-status").textContent = "Loading…";
+    $("apt-panel").classList.remove("hidden");
+    document.body.classList.add("has-detail");
+    renderAirport();
+    loadAirport(code).then(() => {
+      const a = AP.info?.airport;
+      if (fly && a) map.flyTo({ center: [a.lon, a.lat], zoom: Math.max(map.getZoom(), 11.5), speed: 1.4 });
+    });
+    clearInterval(AP.timer);
+    AP.timer = setInterval(() => AP.code && loadAirport(AP.code), 60000);
+  }
+  function closeAirport() {
+    AP.code = null;
+    clearInterval(AP.timer);
+    $("apt-panel").classList.add("hidden");
+    if (!S.sel) document.body.classList.remove("has-detail");
+  }
+  $("apt-close").addEventListener("click", closeAirport);
+  $("apt-body").addEventListener("click", (e) => {
+    const tab = e.target.closest("[data-aptab]");
+    if (tab) { AP.tab = tab.dataset.aptab; renderAirport(); return; }
+    const row = e.target.closest(".bd-row");
+    if (row) {
+      const hex = row.dataset.hex;
+      if (S.ac.has(hex)) select(hex, true);
+      else toast("That aircraft isn't in the current data yet.");
+    }
+  });
+  map.once("load", () => {
+    for (const layer of ["apt-pin", "apt-pin-intl"]) {
+      map.on("click", layer, (e) => {
+        const p = e.features[0].properties;
+        openAirport(p.icao || p.iata);
+      });
+      map.on("mouseenter", layer, () => (map.getCanvas().style.cursor = "pointer"));
+      map.on("mouseleave", layer, () => (map.getCanvas().style.cursor = ""));
+    }
+  });
+
+  // ---------------------------------------------------------------- weather radar overlay (RainViewer)
+  async function refreshRadar() {
+    try {
+      const j = await (await fetch("/api/radar")).json();
+      const last = j.radar?.past?.[j.radar.past.length - 1];
+      if (!last) return;
+      const tiles = [`${j.host}${last.path}/256/{z}/{x}/{y}/2/1_1.png`];
+      const src = map.getSource("radar");
+      if (src) src.setTiles(tiles);
+      else {
+        map.addSource("radar", { type: "raster", tiles, tileSize: 256, maxzoom: 7,
+          attribution: '<a href="https://www.rainviewer.com" target="_blank">RainViewer</a>' });
+        map.addLayer({ id: "radar", type: "raster", source: "radar",
+          layout: { visibility: S.settings.radar ? "visible" : "none" }, paint: { "raster-opacity": ["interpolate", ["linear"], ["zoom"], 6, 0.6, 9, 0.35, 11, 0] } },
+          map.getLayer("apt-apron") ? "apt-apron" : undefined);
+      }
+    } catch {}
+  }
+  function setRadar(on) {
+    if (on && !map.getSource("radar")) refreshRadar();
+    if (map.getLayer("radar")) map.setLayoutProperty("radar", "visibility", on ? "visible" : "none");
+  }
+  setInterval(() => S.settings.radar && refreshRadar(), 600000);
+
   // ---------------------------------------------------------------- search
   const input = $("search");
   input.addEventListener("input", () => {
@@ -992,8 +1306,10 @@
   input.addEventListener("keydown", async (e) => {
     if (e.key === "Escape") { input.value = ""; S.query = ""; input.blur(); renderList(); animate(); return; }
     if (e.key !== "Enter") return;
-    const q = input.value.trim().replace(/\s+/g, "");
+    const rawQ = input.value.trim();
+    const q = rawQ.replace(/\s+/g, "");
     if (!q) return;
+    const aptP = /^[a-z][a-z .'-]{1,}$/i.test(rawQ) ? fetch(`/api/airport-search?q=${encodeURIComponent(rawQ)}`).then((r) => r.json()).catch(() => []) : Promise.resolve([]);
     const lookups = [];
     if (/^[0-7]{4}$/.test(q)) lookups.push(["sqk", q]);
     else {
@@ -1001,7 +1317,7 @@
       if (/^[a-z0-9]{2,8}$/i.test(q)) lookups.push(["callsign", q]);
       if (/^[a-z0-9-]{2,10}$/i.test(q) && (/-/.test(q) || /^N\d/i.test(q))) lookups.push(["reg", q]);
     }
-    if (!lookups.length) return toast("Try a callsign (UAL123), registration (N12345), hex (a1b2c3) or squawk (7700).");
+    if (!lookups.length && !/^[a-z][a-z .'-]{1,}$/i.test(rawQ)) return toast("Try a callsign (UAL123), registration (N12345), hex (a1b2c3), squawk (7700) or airport (ATL).");
     setTab("results");
     $("list").innerHTML = `<div class="empty">Searching worldwide…</div>`;
     const seen = new Map();
@@ -1012,15 +1328,19 @@
       } catch {}
     }));
     S.results = [...seen.values()].filter((d) => typeof d.lat === "number");
+    S.aptResults = await aptP;
     // search shouldn't also filter the live list
     S.query = "";
     renderList();
     animate();
-    if (S.results.length === 1) {
+    const exactApt = S.aptResults.find((a) => [a.iata, a.icao].some((c) => c && c.toUpperCase() === q.toUpperCase()));
+    if (exactApt && !S.results.length) {
+      openAirport(exactApt.icao, { fly: true });
+    } else if (S.results.length === 1 && !S.aptResults.length) {
       ingest(S.results, Date.now());
       select(S.results[0].hex.toLowerCase(), true);
-    } else if (!S.results.length) {
-      toast(`Nothing airborne matches “${q}” right now.`);
+    } else if (!S.results.length && !S.aptResults.length) {
+      toast(`Nothing matches “${rawQ}” right now.`);
     }
   });
 
@@ -1050,6 +1370,7 @@
     labels: () => animate(true),
     airports: (on) => map.getSource("ofm") && SkyAirports.setVisible(map, on),
     legend: (on) => document.querySelector(".legend").classList.toggle("hidden", !on),
+    radar: (on) => setRadar(on),
   };
   document.querySelectorAll("#settings [data-setting]").forEach((el) => {
     const k = el.dataset.setting;
@@ -1085,15 +1406,16 @@
     if (e.key === "/" && document.activeElement !== input) { e.preventDefault(); input.focus(); input.select(); }
     if (e.key === "Escape" && !settingsEl.classList.contains("hidden")) { settingsEl.classList.add("hidden"); $("btn-settings").classList.remove("on"); return; }
     if (e.key === "Escape" && document.activeElement !== input && S.sel) select(null);
+    else if (e.key === "Escape" && document.activeElement !== input && AP.code) closeAirport();
   });
   map.on("moveend", () => { animate(true); if (S.tab === "view") renderList(); });
 
   let toastTimer;
-  function toast(msg) {
+  function toast(msg, ms = 3500) {
     const t = $("toast");
     t.textContent = msg;
     t.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.add("hidden"), 3500);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), ms);
   }
 })();

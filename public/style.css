@@ -120,8 +120,8 @@ body.has-detail .emg-banner { right: 404px; }
 .photo { height: 190px; background: #0f1218 center/cover no-repeat; position: relative; flex-shrink: 0; }
 .photo::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, transparent 55%, var(--glass-strong)); }
 .photo-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--faint); font-size: 12px; }
-.d-body { padding: 4px 16px 16px; overflow-y: auto; overflow-x: hidden; flex: 1; }
-.d-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-top: -10px; position: relative; }
+.d-body { padding: 8px 16px 16px; overflow-y: auto; overflow-x: hidden; flex: 1; }
+.d-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; position: relative; }
 .d-callsign { font: 700 26px var(--mono); letter-spacing: -0.02em; }
 .d-airline { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
 .squawk { display: flex; flex-direction: column; align-items: center; padding: 6px 12px; border-radius: 10px;
@@ -251,3 +251,64 @@ body.has-detail .attrib { right: 406px; }
   .legend { display: none; }
   .brand span { display: none; }
 }
+
+/* ---------- airport panel ---------- */
+#apt-panel { padding-top: 0; }
+.apt-head { padding: 16px 16px 12px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.apt-codes-row { display: flex; align-items: baseline; gap: 10px; }
+.apt-code { font: 700 30px var(--mono); letter-spacing: -0.02em; }
+.apt-codes { font: 12px var(--mono); color: var(--muted); }
+.apt-name { font-weight: 600; font-size: 13.5px; margin-top: 2px; padding-right: 30px; }
+.apt-city { color: var(--muted); font-size: 12px; }
+.apt-chip { display: inline-block; margin-top: 10px; padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid; }
+.apt-chip.good { color: var(--ok); border-color: rgba(61,220,151,.45); background: rgba(61,220,151,.1); }
+.apt-chip.warn { color: var(--warn); border-color: rgba(255,181,71,.5); background: rgba(255,181,71,.1); }
+.apt-chip.bad { color: #ffb3ba; border-color: rgba(255,77,94,.6); background: rgba(255,77,94,.15); }
+.apt-chip.muted { color: var(--muted); border-color: var(--line-2); background: rgba(255,255,255,.03); }
+.wx-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.fltcat { font: 700 13px var(--mono); padding: 8px 10px; border-radius: 9px; min-width: 56px; text-align: center; background: rgba(255,255,255,.06); }
+.fltcat.VFR { background: rgba(61,220,151,.16); color: var(--ok); }
+.fltcat.MVFR { background: rgba(77,163,255,.18); color: var(--accent-2); }
+.fltcat.IFR { background: rgba(255,77,94,.18); color: #ff8f9a; }
+.fltcat.LIFR { background: rgba(200,90,255,.2); color: #e2a6ff; }
+.wx-cond { font-weight: 600; font-size: 13.5px; }
+.wx-sub { color: var(--muted); font-size: 11.5px; line-height: 1.35; }
+.wx-head > div:nth-child(2) { flex: 1; min-width: 0; }
+.wx-temp { font: 600 20px var(--mono); text-align: right; display: flex; flex-direction: column; }
+.wx-temp small { font-size: 11px; color: var(--muted); }
+.impact { margin-top: 8px; padding: 8px 11px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); }
+.impact.good { background: rgba(61,220,151,.07); border-color: rgba(61,220,151,.25); }
+.impact.warn { background: rgba(255,181,71,.08); border-color: rgba(255,181,71,.3); }
+.impact.bad { background: rgba(255,77,94,.1); border-color: rgba(255,77,94,.4); }
+.raw { margin-top: 8px; font-size: 11.5px; color: var(--muted); }
+.raw summary { cursor: pointer; }
+.raw code { display: block; margin-top: 6px; padding: 8px; border-radius: 8px; background: rgba(255,255,255,.04); font: 11px/1.5 var(--mono); color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.dl-card { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); margin-bottom: 8px; background: rgba(255,255,255,.03); }
+.dl-card.warn { border-color: rgba(255,181,71,.4); background: rgba(255,181,71,.06); }
+.dl-card.bad { border-color: rgba(255,77,94,.5); background: rgba(255,77,94,.08); }
+.dl-card.good { border-color: rgba(61,220,151,.3); background: rgba(61,220,151,.05); }
+.dl-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.dl-title { font-weight: 700; font-size: 13px; }
+.dl-nums { font: 600 12px var(--mono); white-space: nowrap; }
+.dl-cat { font-size: 12px; margin-top: 3px; }
+.trend { font-size: 10.5px; margin-left: 4px; }
+.trend.up { color: var(--emg); } .trend.down { color: var(--ok); }
+.dl-desc, .dl-why { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.45; }
+.dl-why b { color: var(--text); }
+.dl-raw { font: 10.5px var(--mono); color: var(--faint); margin-top: 6px; }
+.apt-tabs { display: inline-flex; margin-bottom: 8px; }
+.board { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.bd-row { display: grid; grid-template-columns: 1.1fr 1fr auto; gap: 8px; align-items: center; padding: 8px 10px; border-top: 1px solid var(--line); cursor: pointer; background: rgba(18,21,28,.96); }
+.bd-row:first-child { border-top: 0; }
+.bd-row:hover { background: rgba(77,163,255,.08); }
+.bd-cs, .bd-ap { font: 600 12.5px var(--mono); }
+.bd-al, .bd-city { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bd-st { text-align: right; }
+.bd-t { font: 10.5px var(--mono); color: var(--muted); margin-top: 3px; }
+.st-chip { font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px; white-space: nowrap; background: rgba(255,255,255,.06); }
+.st-chip.good { color: var(--ok); background: rgba(61,220,151,.12); }
+.st-chip.warn { color: var(--warn); background: rgba(255,181,71,.12); }
+.st-chip.info { color: var(--accent-2); background: rgba(77,163,255,.12); }
+.st-chip.muted { color: var(--muted); }
+.hist-note.small { margin-top: 8px; font-size: 11px; }
+.apt-row .apt-ic { width: 6px; color: var(--accent-2); font-size: 12px; }

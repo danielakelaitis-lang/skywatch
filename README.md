@@ -25,14 +25,19 @@ When you zoom in past continent level, adsb.lol adds richer local data every 8 s
 - Live aircraft over the area you're viewing (up to a 250 nm radius), refreshed every 8 s, with motion smoothed between updates
 - Icons coloured by altitude and shaped by type (light, jet, heavy, helicopter, ground vehicle)
 - Squawk codes with plain-English meanings (7500/7600/7700 emergencies, VFR 1200/7000, SAR, firefighting, …)
-- Emergency banner for aircraft in view, plus a worldwide 7700 check every 3 minutes
+- Emergency banner for confirmed emergency squawks anywhere in the world
 - Detail panel: photo, route (origin → destination with progress and ETA), altitude, speed, vertical rate, autopilot selected altitude/heading, QNH, IAS/TAS/Mach, wind, OAT, registration, type, operator, signal and ADS-B quality data
 - Flight history: full path and altitude profile since takeoff, departure time, time aloft, distance, max altitude, a phase timeline (takeoff, cruise, step climbs, descent), and recent flights with an OpenSky account
 - Airport view: zoom into any airport for runways with edge lights, approach lights, red thresholds and runway numbers, yellow taxiway letters, and airport name pins (OpenStreetMap data via OpenFreeMap)
 - Emergency squawks only alert once confirmed: a second source agrees, or the code is seen twice. One-off 7500/7600/7700 readings show as "unconfirmed".
 - Settings (gear icon): labels, airport details, legend, locate me, data credits. Zoom with the mouse wheel or pinch.
+- Airport panel (click an airport pin or search a code like SFO or a name like "heathrow"):
+  - Live weather from aviationweather.gov: flight conditions (VFR/MVFR/IFR/LIFR), wind, visibility, ceiling, temperature, raw METAR and TAF forecast, and a weather-impact rating
+  - FAA delays for US airports: ground stops, ground delay programs, departure/arrival delays with trend, and a plain-English "why" (for weather delays, what's happening right now)
+  - Live departures and arrivals boards built from ADS-B and known routes (at gate, taxiing, departed, approaching, landed, with estimated times)
+- Weather radar overlay (Settings), from RainViewer
 - Follow mode
-- Worldwide search: press Enter to look up a callsign, registration, ICAO hex or squawk
+- Worldwide search: press Enter to look up a callsign, registration, ICAO hex, squawk or airport
 - Filters (airborne, military, emergency, helicopters), sorting, label toggle, and Locate me
 
 Keys: `/` focuses search, `Esc` closes the panel.

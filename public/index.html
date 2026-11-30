@@ -4,10 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Skywatch — Live Flight Tracker</title>
+  <meta name="description" content="Live worldwide flight tracker with squawk codes, routes and flight history." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230b0d12'/%3E%3Cpath fill='%234da3ff' transform='rotate(45 12 12) translate(2.4 2.4) scale(.8)' d='M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <link href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" rel="stylesheet" />
   <link href="style.css" rel="stylesheet" />
 </head>
 <body>
@@ -21,7 +23,7 @@
     </div>
     <div class="search">
       <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 3.5 10.9l4.3 4.3 1.4-1.4-4.3-4.3A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/></svg>
-      <input id="search" type="text" placeholder="Callsign, registration, hex or squawk…" autocomplete="off" spellcheck="false" />
+      <input id="search" type="text" placeholder="Flight, registration, squawk or airport…" autocomplete="off" spellcheck="false" />
       <kbd>/</kbd>
     </div>
     <div class="stats">
@@ -117,6 +119,20 @@
     </div>
   </aside>
 
+  <!-- Airport panel -->
+  <aside class="panel right glass hidden" id="apt-panel">
+    <button class="close" id="apt-close" title="Close (Esc)">
+      <svg viewBox="0 0 24 24"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6L19 6.4 17.6 5 12 10.6z"/></svg>
+    </button>
+    <div class="apt-head">
+      <div class="apt-codes-row"><span class="apt-code" id="apt-code">—</span><span class="apt-codes" id="apt-codes"></span></div>
+      <div class="apt-name" id="apt-name"></div>
+      <div class="apt-city" id="apt-city"></div>
+      <div class="apt-chip muted" id="apt-status">Loading…</div>
+    </div>
+    <div class="d-body" id="apt-body"></div>
+  </aside>
+
   <!-- Legend -->
   <div class="legend glass">
     <div class="legend-bar"></div>
@@ -130,6 +146,8 @@
       <input type="checkbox" class="switch" data-setting="labels" /></label>
     <label class="set-row"><span><b>Airport details</b><small>Runways, lights, taxiways and airport names</small></span>
       <input type="checkbox" class="switch" data-setting="airports" /></label>
+    <label class="set-row"><span><b>Weather radar</b><small>Live rain and snow radar on the map</small></span>
+      <input type="checkbox" class="switch" data-setting="radar" /></label>
     <label class="set-row"><span><b>Altitude legend</b><small>Colour key in the bottom corner</small></span>
       <input type="checkbox" class="switch" data-setting="legend" /></label>
     <button class="set-btn" id="btn-locate">
@@ -142,6 +160,8 @@
       Live positions: <a href="https://opensky-network.org" target="_blank" rel="noopener">OpenSky Network</a>,
       <a href="https://adsb.lol" target="_blank" rel="noopener">adsb.lol</a>, <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a><br />
       Routes &amp; owners: <a href="https://www.adsbdb.com" target="_blank" rel="noopener">adsbdb.com</a><br />
+      Weather: <a href="https://aviationweather.gov" target="_blank" rel="noopener">aviationweather.gov</a>, radar <a href="https://www.rainviewer.com" target="_blank" rel="noopener">RainViewer</a><br />
+      Delays: <a href="https://nasstatus.faa.gov" target="_blank" rel="noopener">FAA NAS Status</a> · Airports: <a href="https://ourairports.com" target="_blank" rel="noopener">OurAirports</a><br />
       Photos: <a href="https://www.planespotters.net" target="_blank" rel="noopener">planespotters.net</a><br />
       Map: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a>,
       <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>,
@@ -153,7 +173,7 @@
 
   <div class="toast hidden" id="toast"></div>
 
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
   <script src="squawks.js"></script>
   <script src="airports.js"></script>
   <script src="app.js"></script>

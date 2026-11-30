@@ -28,6 +28,9 @@ When you zoom in past continent level, adsb.lol adds richer local data every 8 s
 - Emergency banner for aircraft in view, plus a worldwide 7700 check every 3 minutes
 - Detail panel: photo, route (origin → destination with progress and ETA), altitude, speed, vertical rate, autopilot selected altitude/heading, QNH, IAS/TAS/Mach, wind, OAT, registration, type, operator, signal and ADS-B quality data
 - Flight history: full path and altitude profile since takeoff, departure time, time aloft, distance, max altitude, a phase timeline (takeoff, cruise, step climbs, descent), and recent flights with an OpenSky account
+- Airport view: zoom into any airport for runways with edge lights, approach lights, red thresholds and runway numbers, yellow taxiway letters, and airport name pins (OpenStreetMap data via OpenFreeMap)
+- Emergency squawks only alert once confirmed: a second source agrees, or the code is seen twice. One-off 7500/7600/7700 readings show as "unconfirmed".
+- Settings (gear icon): labels, airport details, legend, locate me, data credits. Zoom with the mouse wheel or pinch.
 - Follow mode
 - Worldwide search: press Enter to look up a callsign, registration, ICAO hex or squawk
 - Filters (airborne, military, emergency, helicopters), sorting, label toggle, and Locate me

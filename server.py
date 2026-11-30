@@ -165,7 +165,7 @@ M2FT, MS2KT, MS2FPM = 3.28084, 1.943844, 196.8504
 
 def compact_states(raw):
     """OpenSky state vectors -> compact rows the browser expands.
-    row = [hex, flight, lat, lon, alt_ft|'g', gs_kt, track, vr_fpm, squawk, cat, country, seen_pos_s, geo_alt_ft]"""
+    row = [hex, flight, lat, lon, alt_ft|"g", gs_kt, track, vr_fpm, squawk, cat, country, seen_pos_s, geo_alt_ft, emergency_confirmed]"""
     j = json.loads(raw)
     now = j.get("time") or time.time()
     out = []
@@ -183,7 +183,47 @@ def compact_states(raw):
             max(0, round(now - (s[3] or now))),
             round(s[13] * M2FT) if s[13] is not None else None,
         ])
+    confirm_emergencies(out)
     return json.dumps({"now": now, "ac": out}, separators=(",", ":")).encode()
+
+
+EMG_SQUAWKS = {"7500", "7600", "7700"}
+EMG_STATUS = {"general", "nordo", "unlawful", "downed"}
+_emg_prev = {}
+
+
+def confirm_emergencies(rows):
+    """OpenSky squawks are sometimes mis-decoded, and pilots dial through 7xxx codes.
+    Only flag an emergency (row[13] = 1) when a second source agrees or it persists
+    across two world snapshots. If adsb.lol sees a different code, use that one."""
+    global _emg_prev
+    streak, checks = {}, 0
+    for r in rows:
+        flag = 0
+        if r[8] in EMG_SQUAWKS:
+            key = (r[0], r[8])
+            n = _emg_prev.get(key, 0) + 1
+            streak[key] = n
+            ok = n >= 2
+            if checks < 15:
+                checks += 1
+                s, b, _ = cached_fetch("find/hex/" + r[0], 60, lambda h=r[0]: adsb_get("/hex/" + h))
+                if s == 200:
+                    try:
+                        j = json.loads(b)
+                        ac = j.get("ac") or j.get("aircraft") or []
+                    except Exception:
+                        ac = []
+                    if ac:
+                        sq, em = ac[0].get("squawk"), ac[0].get("emergency")
+                        if em in EMG_STATUS or sq == r[8]:
+                            ok = True
+                        elif sq:
+                            ok = False
+                            r[8] = sq  # second source disagrees: false alarm
+            flag = 1 if ok else 0
+        r.append(flag)
+    _emg_prev = streak
 
 
 def global_ttl():
@@ -343,7 +383,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv = ThreadingHTTPServer((os.environ.get("HOST", "0.0.0.0"), PORT), Handler)
     print(f"Flight tracker running at http://localhost:{PORT}")
     print("OpenSky:", "signed in (credentials found)" if opensky_creds() else "anonymous (add credentials.json for more)")
     try:

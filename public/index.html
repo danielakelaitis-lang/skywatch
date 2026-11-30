@@ -30,6 +30,9 @@
       <div class="stat"><span id="st-mil">—</span><label>military</label></div>
       <div class="stat alert-stat" id="st-emg-wrap"><span id="st-emg">0</span><label>emergency</label></div>
       <div class="live"><i></i><span id="st-status">Connecting</span></div>
+      <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24"><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3h-4l-.4 2.7a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1L11 21h4l.4-2.7c.6-.3 1.2-.6 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
+      </button>
     </div>
   </header>
 
@@ -120,19 +123,39 @@
     <div class="legend-labels"><span>GND</span><span>5k</span><span>10k</span><span>20k</span><span>30k</span><span>40k+</span></div>
   </div>
 
-  <div class="map-controls">
-    <button class="ctl glass" id="btn-locate" title="Center on my location">
+  <!-- Settings -->
+  <div class="settings glass hidden" id="settings">
+    <div class="set-title">Settings</div>
+    <label class="set-row"><span><b>Aircraft labels</b><small>Callsigns next to planes when zoomed in</small></span>
+      <input type="checkbox" class="switch" data-setting="labels" /></label>
+    <label class="set-row"><span><b>Airport details</b><small>Runways, lights, taxiways and airport names</small></span>
+      <input type="checkbox" class="switch" data-setting="airports" /></label>
+    <label class="set-row"><span><b>Altitude legend</b><small>Colour key in the bottom corner</small></span>
+      <input type="checkbox" class="switch" data-setting="legend" /></label>
+    <button class="set-btn" id="btn-locate">
       <svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 3h-2.1A7 7 0 0 0 13 5.1V3h-2v2.1A7 7 0 0 0 5.1 11H3v2h2.1a7 7 0 0 0 5.9 5.9V21h2v-2.1a7 7 0 0 0 5.9-5.9H21zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg>
+      Center on my location
     </button>
-    <button class="ctl glass" id="btn-labels" title="Toggle labels">
-      <svg viewBox="0 0 24 24"><path d="M5 4v3h5.5v12h3V7H19V4z"/></svg>
-    </button>
+    <div class="set-sub">Zoom with the mouse wheel or trackpad, or pinch with two fingers on a phone.</div>
+    <div class="set-title small">Data &amp; credits</div>
+    <div class="set-credits">
+      Live positions: <a href="https://opensky-network.org" target="_blank" rel="noopener">OpenSky Network</a>,
+      <a href="https://adsb.lol" target="_blank" rel="noopener">adsb.lol</a>, <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a><br />
+      Routes &amp; owners: <a href="https://www.adsbdb.com" target="_blank" rel="noopener">adsbdb.com</a><br />
+      Photos: <a href="https://www.planespotters.net" target="_blank" rel="noopener">planespotters.net</a><br />
+      Map: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a>,
+      <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>,
+      <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a>
+    </div>
   </div>
+
+  <div class="attrib"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a> · <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a></div>
 
   <div class="toast hidden" id="toast"></div>
 
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script src="squawks.js"></script>
+  <script src="airports.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

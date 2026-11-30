@@ -7,7 +7,6 @@
   // ---------------------------------------------------------------- config
   const POLL_MS = 8000;           // area refresh (be kind to free APIs)
   const ANIM_MS = 200;            // dead-reckoning redraw
-  const GLOBAL_EMG_MS = 180000;   // worldwide 7700 sweep
   const MAX_EXTRAP_S = 40;
   const STYLE = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
 
@@ -20,12 +19,12 @@
     sort: "alt",
     tab: "view",
     results: [],
-    labels: true,
+    settings: Object.assign({ labels: true, airports: true, legend: true },
+      JSON.parse(localStorage.getItem("skywatch.settings") || "{}")),
     query: "",
     routeCache: new Map(),
     photoCache: new Map(),
     acftCache: new Map(),
-    globalEmg: [],
     lastFetch: 0,
     fetching: false,
   };
@@ -69,7 +68,9 @@
   const callsign = (d) => (d.flight || "").trim();
   const label = (d) => callsign(d) || d.r || d.hex.toUpperCase();
   const isMil = (d) => (d.dbFlags & 1) === 1;
-  const isEmg = (d) => EMERGENCY_SQUAWKS.has(d.squawk) || (d.emergency && d.emergency !== "none");
+  // only *confirmed* emergencies count (see updateEmergency)
+  const isEmg = (d) => !!d._emg;
+  const EMG_STATUS = new Set(["general", "nordo", "unlawful", "downed"]);
   const isHeli = (d) => d.category === "A7";
 
   // altitude colour ramp
@@ -158,17 +159,17 @@
     style: STYLE,
     center: saved?.c || [-73.9, 40.7],
     zoom: saved?.z ?? 7.5,
-    attributionControl: { compact: true, customAttribution: "Live data © adsb.lol / adsb.fi · routes adsbdb.com · photos planespotters.net" },
+    attributionControl: false,
     dragRotate: false,
     pitchWithRotate: false,
   });
   map.touchZoomRotate.disableRotation();
+  window.skywatchMap = map; // handy for debugging from the console
   // keep the canvas matched to its container (e.g. page opened in a hidden tab/pane)
   new ResizeObserver(() => map.resize()).observe(document.getElementById("map"));
   window.addEventListener("resize", () => map.resize());
   map.once("load", () => map.resize());
-  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
-  map.addControl(new maplibregl.ScaleControl({ unit: "nautical" }), "bottom-right");
+  map.addControl(new maplibregl.ScaleControl({ unit: "nautical", maxWidth: 96 }), "bottom-right");
 
   map.on("styleimagemissing", (e) => {
     if (!e.id.includes("|")) return;
@@ -184,6 +185,7 @@
         try { map.setPaintProperty(l.id, "text-opacity", 0.7); } catch {}
       }
     }
+    SkyAirports.install(map, { visible: S.settings.airports });
     map.addSource("route", { type: "geojson", data: empty });
     map.addSource("trail", { type: "geojson", data: empty, lineMetrics: false });
     map.addSource("aircraft", { type: "geojson", data: empty });
@@ -236,8 +238,6 @@
     setInterval(poll, POLL_MS);
     setInterval(animate, ANIM_MS);
     setInterval(() => S.sel && renderDetail(false), 1000);
-    globalEmergencies();
-    setInterval(globalEmergencies, GLOBAL_EMG_MS);
   });
 
   let moveTimer;
@@ -271,6 +271,7 @@
       a.d = d;
       a.src = src;
       a.lastSeen = now;
+      updateEmergency(a, d, src, now);
       if (typeof d.lat === "number") {
         a.base = (snapshot ?? now) - (d.seen_pos || 0) * 1000;
         const last = a.trail[a.trail.length - 1];
@@ -278,6 +279,27 @@
         if (a.trail.length > 1500) a.trail.splice(0, a.trail.length - 1500);
       }
     }
+  }
+
+  // A 7500/7600/7700 squawk only counts once it is backed up: the aircraft's own ADS-B
+  // emergency status agrees, or the same code is seen in two separate updates. This filters
+  // pilots dialling through 7xxx while changing codes and one-off decoding glitches.
+  // World (OpenSky) rows arrive already checked by the server.
+  function updateEmergency(a, d, src, now) {
+    const raw = EMERGENCY_SQUAWKS.has(d.squawk);
+    if (src === "osky") {
+      d._emg = d._emgOk === 1 || (raw && a.okSq === d.squawk);
+      d._emgPending = raw && !d._emg;
+      if (d._emg) a.okSq = d.squawk;
+      return;
+    }
+    if (EMG_STATUS.has(d.emergency)) { d._emg = true; a.okSq = d.squawk; return; }
+    if (!raw) { a.emgSq = null; a.emgStreak = 0; a.okSq = null; d._emg = false; return; }
+    if (a.emgSq !== d.squawk) { a.emgSq = d.squawk; a.emgStreak = 0; a.emgT = 0; }
+    if (now - (a.emgT || 0) > 3000) { a.emgStreak++; a.emgT = now; }
+    if (a.emgStreak >= 2) a.okSq = d.squawk;
+    d._emg = a.okSq === d.squawk;
+    d._emgPending = !d._emg;
   }
 
   function prune(now) {
@@ -335,7 +357,7 @@
       const snap = j.now * 1000;
       const list = j.ac.map((x) => ({
         hex: x[0], flight: x[1], lat: x[2], lon: x[3], alt_baro: x[4] === "g" ? "ground" : x[4], gs: x[5], track: x[6],
-        baro_rate: x[7], squawk: x[8] || undefined, category: x[9] || undefined, country: x[10], seen_pos: x[11], alt_geom: x[12],
+        baro_rate: x[7], squawk: x[8] || undefined, category: x[9] || undefined, country: x[10], seen_pos: x[11], alt_geom: x[12], _emgOk: x[13],
         type: "opensky", emergency: "none",
       }));
       S.globalCount = list.length;
@@ -353,14 +375,6 @@
     renderBanner();
     if (S.sel) renderDetail(true);
     animate(true);
-  }
-
-  async function globalEmergencies() {
-    try {
-      const f = await api(`/api/find?by=sqk&q=7700`);
-      S.globalEmg = (f.ac || f.aircraft || []).filter((d) => typeof d.lat === "number");
-      renderBanner();
-    } catch {}
   }
 
   function setStatus(ok, msg) {
@@ -420,7 +434,7 @@
     const every = S.shown > 4000 ? 1500 : S.shown > 1500 ? 700 : ANIM_MS;
     if (force !== true && now - lastAnim < every - 20) return;
     lastAnim = now;
-    const showLabels = S.labels && map.getZoom() >= 6.5;
+    const showLabels = S.settings.labels && map.getZoom() >= 6.5;
     const inView = viewTester();
     const feats = [];
     for (const [hex, a] of S.ac) {
@@ -566,9 +580,8 @@
 
   // ---------------------------------------------------------------- emergency banner
   function renderBanner() {
-    const seen = new Set(), items = [];
-    for (const [hex, a] of S.ac) if (isEmg(a.d) && typeof a.d.lat === "number") { seen.add(hex); items.push(a.d); }
-    for (const d of S.globalEmg) if (!seen.has(d.hex.toLowerCase())) items.push(d);
+    const items = [];
+    for (const a of S.ac.values()) if (isEmg(a.d) && typeof a.d.lat === "number") items.push(a.d);
     const el = $("emg-banner");
     el.classList.toggle("hidden", !items.length);
     el.innerHTML = items.slice(0, 6).map((d) => {
@@ -579,10 +592,7 @@
   $("emg-banner").addEventListener("click", (e) => {
     const p = e.target.closest(".emg-pill");
     if (!p) return;
-    const hex = p.dataset.hex;
-    const g = S.globalEmg.find((d) => d.hex.toLowerCase() === hex);
-    if (g && !S.ac.has(hex)) ingest([g], Date.now());
-    select(hex, true);
+    select(p.dataset.hex, true);
   });
 
   // ---------------------------------------------------------------- selection + details
@@ -627,10 +637,13 @@
     const sq = d.squawk || "----";
     const info = squawkInfo(d.squawk);
     const sqEl = $("d-squawk");
-    sqEl.className = "squawk" + (isEmg(d) ? " emg" : info?.level === "warn" ? " warn" : "");
+    sqEl.className = "squawk" + (isEmg(d) ? " emg" : d._emgPending || info?.level === "warn" ? " warn" : "");
     sqEl.querySelector(".sq-code").textContent = sq;
     const mean = $("d-sqmeaning");
-    if (info || (d.emergency && d.emergency !== "none")) {
+    if (d._emgPending) {
+      mean.className = "sq-meaning warn";
+      mean.innerHTML = `<b>${esc(sq)} · ${esc(info?.name || "Emergency code")} (unconfirmed)</b>Seen only once so far. This is often a pilot dialling a new code or a decoding glitch. It becomes an alert if a second report agrees.`;
+    } else if (info || (d.emergency && d.emergency !== "none")) {
       mean.className = "sq-meaning " + (isEmg(d) ? "emg" : info?.level || "");
       mean.innerHTML = info ? `<b>${esc(sq)} · ${esc(info.name)}</b>${esc(info.desc)}` : `<b>Emergency: ${esc(d.emergency)}</b>Transponder is broadcasting an emergency status.`;
     } else {
@@ -1032,22 +1045,45 @@
     const a = S.ac.get(S.sel);
     if (S.follow && a?.pos) map.flyTo({ center: a.pos, zoom: Math.max(map.getZoom(), 8) });
   });
-  $("btn-labels").classList.add("on");
-  $("btn-labels").addEventListener("click", (e) => {
-    S.labels = !S.labels;
-    e.currentTarget.classList.toggle("on", S.labels);
-    animate();
+  // ---------------------------------------------------------------- settings
+  const applySetting = {
+    labels: () => animate(true),
+    airports: (on) => map.getSource("ofm") && SkyAirports.setVisible(map, on),
+    legend: (on) => document.querySelector(".legend").classList.toggle("hidden", !on),
+  };
+  document.querySelectorAll("#settings [data-setting]").forEach((el) => {
+    const k = el.dataset.setting;
+    el.checked = !!S.settings[k];
+    el.addEventListener("change", () => {
+      S.settings[k] = el.checked;
+      localStorage.setItem("skywatch.settings", JSON.stringify(S.settings));
+      applySetting[k]?.(el.checked);
+    });
+  });
+  applySetting.legend(S.settings.legend);
+  const settingsEl = $("settings");
+  $("btn-settings").addEventListener("click", (e) => {
+    e.stopPropagation();
+    settingsEl.classList.toggle("hidden");
+    $("btn-settings").classList.toggle("on", !settingsEl.classList.contains("hidden"));
+  });
+  document.addEventListener("click", (e) => {
+    if (!settingsEl.classList.contains("hidden") && !settingsEl.contains(e.target)) {
+      settingsEl.classList.add("hidden");
+      $("btn-settings").classList.remove("on");
+    }
   });
   $("btn-locate").addEventListener("click", () => {
     if (!navigator.geolocation) return toast("Geolocation isn't available in this browser.");
     navigator.geolocation.getCurrentPosition(
-      (p) => map.flyTo({ center: [p.coords.longitude, p.coords.latitude], zoom: 8.5 }),
+      (p) => map.flyTo({ center: [p.coords.longitude, p.coords.latitude], zoom: 9 }),
       () => toast("Couldn't get your location."),
       { timeout: 8000 }
     );
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "/" && document.activeElement !== input) { e.preventDefault(); input.focus(); input.select(); }
+    if (e.key === "Escape" && !settingsEl.classList.contains("hidden")) { settingsEl.classList.add("hidden"); $("btn-settings").classList.remove("on"); return; }
     if (e.key === "Escape" && document.activeElement !== input && S.sel) select(null);
   });
   map.on("moveend", () => { animate(true); if (S.tab === "view") renderList(); });

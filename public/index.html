@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Skywatch — Live Flight Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <link href="style.css" rel="stylesheet" />
+</head>
+<body>
+  <div id="map"></div>
+
+  <!-- Top bar -->
+  <header class="topbar glass">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" class="brand-icon"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>
+      <span>Skywatch</span>
+    </div>
+    <div class="search">
+      <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 3.5 10.9l4.3 4.3 1.4-1.4-4.3-4.3A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/></svg>
+      <input id="search" type="text" placeholder="Callsign, registration, hex or squawk…" autocomplete="off" spellcheck="false" />
+      <kbd>/</kbd>
+    </div>
+    <div class="stats">
+      <div class="stat"><span id="st-world">—</span><label>worldwide</label></div>
+      <div class="stat"><span id="st-count">—</span><label>in view</label></div>
+      <div class="stat"><span id="st-mil">—</span><label>military</label></div>
+      <div class="stat alert-stat" id="st-emg-wrap"><span id="st-emg">0</span><label>emergency</label></div>
+      <div class="live"><i></i><span id="st-status">Connecting</span></div>
+    </div>
+  </header>
+
+  <!-- Emergency banner -->
+  <div id="emg-banner" class="emg-banner hidden"></div>
+
+  <!-- Left panel: list + filters -->
+  <aside class="panel left glass" id="left">
+    <div class="panel-head">
+      <div class="tabs">
+        <button class="tab active" data-tab="view">In view</button>
+        <button class="tab" data-tab="results">Search</button>
+      </div>
+      <select id="sort">
+        <option value="alt">Altitude</option>
+        <option value="spd">Speed</option>
+        <option value="dist">Distance</option>
+        <option value="cs">Callsign</option>
+      </select>
+    </div>
+    <div class="filters">
+      <button class="chip" data-filter="airborne">Airborne only</button>
+      <button class="chip" data-filter="mil">Military</button>
+      <button class="chip" data-filter="emg">Emergency</button>
+      <button class="chip" data-filter="heli">Helicopters</button>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="list-foot" id="list-foot"></div>
+  </aside>
+
+  <!-- Right panel: aircraft details -->
+  <aside class="panel right glass hidden" id="detail">
+    <button class="close" id="close-detail" title="Close (Esc)">
+      <svg viewBox="0 0 24 24"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6L19 6.4 17.6 5 12 10.6z"/></svg>
+    </button>
+    <div class="photo" id="d-photo"><div class="photo-empty">No photo</div></div>
+    <div class="d-body">
+      <div class="d-head">
+        <div>
+          <div class="d-callsign" id="d-callsign">—</div>
+          <div class="d-airline" id="d-airline">—</div>
+        </div>
+        <div class="squawk" id="d-squawk">
+          <span class="sq-code">----</span>
+          <span class="sq-label">squawk</span>
+        </div>
+      </div>
+      <div class="sq-meaning hidden" id="d-sqmeaning"></div>
+
+      <div class="route" id="d-route">
+        <div class="ap"><div class="iata" id="r-o-code">—</div><div class="city" id="r-o-city">Origin</div></div>
+        <div class="route-mid">
+          <div class="route-bar"><div class="route-fill" id="r-fill"></div><div class="route-plane" id="r-plane">✈</div></div>
+          <div class="route-meta" id="r-meta">Route unknown</div>
+        </div>
+        <div class="ap right"><div class="iata" id="r-d-code">—</div><div class="city" id="r-d-city">Destination</div></div>
+      </div>
+
+      <div class="section-title">Flight</div>
+      <div class="grid" id="g-flight"></div>
+
+      <div class="section-title">Altitude profile <span class="muted" id="profile-note"></span></div>
+      <canvas id="profile" height="70"></canvas>
+
+      <div class="section-title">Flight history</div>
+      <div id="history"></div>
+
+      <div class="section-title">Autopilot &amp; air data</div>
+      <div class="grid" id="g-air"></div>
+
+      <div class="section-title">Aircraft</div>
+      <div class="grid" id="g-acft"></div>
+
+      <div class="section-title">Transponder</div>
+      <div class="grid" id="g-xpdr"></div>
+
+      <div class="d-actions">
+        <button class="btn" id="btn-follow">Follow</button>
+        <a class="btn ghost" id="btn-ext" target="_blank" rel="noopener">Open in ADSB.lol ↗</a>
+      </div>
+      <div class="photo-credit" id="d-credit"></div>
+    </div>
+  </aside>
+
+  <!-- Legend -->
+  <div class="legend glass">
+    <div class="legend-bar"></div>
+    <div class="legend-labels"><span>GND</span><span>5k</span><span>10k</span><span>20k</span><span>30k</span><span>40k+</span></div>
+  </div>
+
+  <div class="map-controls">
+    <button class="ctl glass" id="btn-locate" title="Center on my location">
+      <svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 3h-2.1A7 7 0 0 0 13 5.1V3h-2v2.1A7 7 0 0 0 5.1 11H3v2h2.1a7 7 0 0 0 5.9 5.9V21h2v-2.1a7 7 0 0 0 5.9-5.9H21zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg>
+    </button>
+    <button class="ctl glass" id="btn-labels" title="Toggle labels">
+      <svg viewBox="0 0 24 24"><path d="M5 4v3h5.5v12h3V7H19V4z"/></svg>
+    </button>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="squawks.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

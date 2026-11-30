@@ -1,0 +1,1063 @@
+/* Skywatch — live flight tracker
+ * Data: adsb.lol / adsb.fi (live ADS-B), adsbdb.com (routes, owners), planespotters.net (photos)
+ */
+(() => {
+  "use strict";
+
+  // ---------------------------------------------------------------- config
+  const POLL_MS = 8000;           // area refresh (be kind to free APIs)
+  const ANIM_MS = 200;            // dead-reckoning redraw
+  const GLOBAL_EMG_MS = 180000;   // worldwide 7700 sweep
+  const MAX_EXTRAP_S = 40;
+  const STYLE = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
+
+  // ---------------------------------------------------------------- state
+  const S = {
+    ac: new Map(),        // hex -> { d, base, trail: [[lon,lat,alt,t]], lastSeen }
+    sel: null,
+    follow: false,
+    filters: new Set(),
+    sort: "alt",
+    tab: "view",
+    results: [],
+    labels: true,
+    query: "",
+    routeCache: new Map(),
+    photoCache: new Map(),
+    acftCache: new Map(),
+    globalEmg: [],
+    lastFetch: 0,
+    fetching: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  // ---------------------------------------------------------------- geo helpers
+  const R_NM = 3440.065;
+  const rad = (d) => (d * Math.PI) / 180;
+  const deg = (r) => (r * 180) / Math.PI;
+  function distNm(lat1, lon1, lat2, lon2) {
+    const dLat = rad(lat2 - lat1), dLon = rad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R_NM * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+  function greatCircle(a, b, n = 64) {
+    const [lon1, lat1, lon2, lat2] = [rad(a[0]), rad(a[1]), rad(b[0]), rad(b[1])];
+    const d = 2 * Math.asin(Math.sqrt(Math.sin((lat2 - lat1) / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin((lon2 - lon1) / 2) ** 2));
+    if (d === 0) return [a, b];
+    const pts = [];
+    let prevLon = null;
+    for (let i = 0; i <= n; i++) {
+      const f = i / n;
+      const A = Math.sin((1 - f) * d) / Math.sin(d), B = Math.sin(f * d) / Math.sin(d);
+      const x = A * Math.cos(lat1) * Math.cos(lon1) + B * Math.cos(lat2) * Math.cos(lon2);
+      const y = A * Math.cos(lat1) * Math.sin(lon1) + B * Math.cos(lat2) * Math.sin(lon2);
+      const z = A * Math.sin(lat1) + B * Math.sin(lat2);
+      let lon = deg(Math.atan2(y, x));
+      const lat = deg(Math.atan2(z, Math.sqrt(x * x + y * y)));
+      if (prevLon !== null) { while (lon - prevLon > 180) lon -= 360; while (lon - prevLon < -180) lon += 360; }
+      prevLon = lon;
+      pts.push([lon, lat]);
+    }
+    return pts;
+  }
+
+  // ---------------------------------------------------------------- aircraft helpers
+  const isGround = (d) => d.alt_baro === "ground";
+  const altOf = (d) => (isGround(d) ? 0 : typeof d.alt_baro === "number" ? d.alt_baro : typeof d.alt_geom === "number" ? d.alt_geom : null);
+  const callsign = (d) => (d.flight || "").trim();
+  const label = (d) => callsign(d) || d.r || d.hex.toUpperCase();
+  const isMil = (d) => (d.dbFlags & 1) === 1;
+  const isEmg = (d) => EMERGENCY_SQUAWKS.has(d.squawk) || (d.emergency && d.emergency !== "none");
+  const isHeli = (d) => d.category === "A7";
+
+  // altitude colour ramp
+  const STOPS = [[0, [255, 138, 61]], [2000, [255, 176, 58]], [5000, [255, 210, 63]], [10000, [139, 224, 78]],
+    [20000, [47, 211, 196]], [30000, [59, 139, 255]], [40000, [179, 107, 255]]];
+  function altColor(alt) {
+    if (alt == null) return "rgb(160,166,178)";
+    if (alt <= 0) return "rgb(138,143,152)";
+    for (let i = 1; i < STOPS.length; i++) {
+      if (alt <= STOPS[i][0]) {
+        const [a0, c0] = STOPS[i - 1], [a1, c1] = STOPS[i];
+        const t = (alt - a0) / (a1 - a0);
+        return `rgb(${c0.map((v, k) => Math.round(v + (c1[k] - v) * t)).join(",")})`;
+      }
+    }
+    return "rgb(179,107,255)";
+  }
+  function colorKey(d) {
+    if (isEmg(d)) return "emg";
+    const a = altOf(d);
+    if (a == null) return "na";
+    if (a <= 0) return "g";
+    return String(Math.min(22, Math.round(a / 2000)));
+  }
+  function keyColor(k) {
+    if (k === "g") return altColor(0);
+    if (k === "na") return altColor(null);
+    return altColor(Math.max(200, +k * 2000));
+  }
+  function shapeOf(d) {
+    const c = d.category || "";
+    if (c === "A7") return "heli";
+    if (c === "A1" || c === "B1" || c === "B4") return "light";
+    if (c[0] === "C") return "veh";
+    if (c === "A4" || c === "A5") return "heavy";
+    return "jet";
+  }
+  const SIZE = { light: 0.72, jet: 0.9, heavy: 1.15, heli: 0.85, veh: 0.5 };
+  function sizeOf(d) {
+    const s = shapeOf(d);
+    if (s === "jet" && d.category === "A2") return 0.8;
+    return SIZE[s];
+  }
+
+  // ---------------------------------------------------------------- icons (drawn lazily)
+  const PATHS = {
+    jet: "M12 1.5c.9 0 1.5 1 1.5 2.2V9l8.5 5v2.1l-8.5-2.6v5l2.6 2V22L12 21l-4.1 1v-1.5l2.6-2v-5L2 16.1V14l8.5-5V3.7c0-1.2.6-2.2 1.5-2.2z",
+    heavy: "M12 1c1 0 1.6 1.1 1.6 2.4V8.6l3 1.8V9h1.6v2.4l3.8 2.3v2.2l-8.4-2.4v4.8l2.8 2.1V23L12 22l-4.4 1v-1.6l2.8-2.1v-4.8L2 16.9v-2.2l3.8-2.3V9h1.6v1.4l3-1.8V3.4C10.4 2.1 11 1 12 1z",
+    light: "M12 2c.8 0 1.2.8 1.2 1.8V8.5H22v2.3l-8.8 1.1v6l3.3 1.3V21H7.5v-1.8l3.3-1.3v-6L2 10.8V8.5h8.8V3.8C10.8 2.8 11.2 2 12 2z",
+    veh: "M8 5h8a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z",
+  };
+  function drawIcon(name) {
+    const [shape, key] = name.split("|");
+    const px = 64, c = document.createElement("canvas");
+    c.width = c.height = px;
+    const g = c.getContext("2d");
+    g.scale(px / 24, px / 24);
+    const fill = key === "sel" ? "#ffffff" : key === "emg" ? "#ff4d5e" : keyColor(key);
+    g.lineJoin = "round";
+    if (key === "sel") { g.shadowColor = "rgba(77,163,255,0.95)"; g.shadowBlur = 5; }
+    if (shape === "heli") {
+      const p = new Path2D();
+      p.ellipse(12, 10, 3.2, 5, 0, 0, Math.PI * 2);
+      p.rect(11.2, 14, 1.6, 7.5);
+      p.rect(9, 20.6, 6, 1.3);
+      g.fillStyle = fill; g.strokeStyle = "rgba(0,0,0,0.65)"; g.lineWidth = 1.2;
+      g.stroke(p); g.fill(p);
+      g.shadowBlur = 0;
+      g.strokeStyle = fill; g.lineWidth = 0.9; g.globalAlpha = 0.85;
+      g.beginPath(); g.moveTo(2.5, 2.5); g.lineTo(21.5, 17.5); g.moveTo(21.5, 2.5); g.lineTo(2.5, 17.5); g.stroke();
+    } else {
+      const p = new Path2D(PATHS[shape] || PATHS.jet);
+      g.strokeStyle = key === "sel" ? "rgba(20,60,120,0.9)" : "rgba(0,0,0,0.65)";
+      g.lineWidth = 1.3;
+      g.stroke(p);
+      g.fillStyle = fill;
+      g.fill(p);
+    }
+    return { width: px, height: px, data: g.getImageData(0, 0, px, px).data };
+  }
+
+  // ---------------------------------------------------------------- map
+  const saved = JSON.parse(localStorage.getItem("skywatch.view") || "null");
+  const map = new maplibregl.Map({
+    container: "map",
+    style: STYLE,
+    center: saved?.c || [-73.9, 40.7],
+    zoom: saved?.z ?? 7.5,
+    attributionControl: { compact: true, customAttribution: "Live data © adsb.lol / adsb.fi · routes adsbdb.com · photos planespotters.net" },
+    dragRotate: false,
+    pitchWithRotate: false,
+  });
+  map.touchZoomRotate.disableRotation();
+  // keep the canvas matched to its container (e.g. page opened in a hidden tab/pane)
+  new ResizeObserver(() => map.resize()).observe(document.getElementById("map"));
+  window.addEventListener("resize", () => map.resize());
+  map.once("load", () => map.resize());
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+  map.addControl(new maplibregl.ScaleControl({ unit: "nautical" }), "bottom-right");
+
+  map.on("styleimagemissing", (e) => {
+    if (!e.id.includes("|")) return;
+    const img = drawIcon(e.id);
+    if (!map.hasImage(e.id)) map.addImage(e.id, img, { pixelRatio: 2 });
+  });
+
+  const empty = { type: "FeatureCollection", features: [] };
+  map.on("load", () => {
+    // tone the basemap down a touch so aircraft pop
+    for (const l of map.getStyle().layers) {
+      if (l.type === "symbol" && l.layout?.["text-field"] && /place|label|poi/.test(l.id)) {
+        try { map.setPaintProperty(l.id, "text-opacity", 0.7); } catch {}
+      }
+    }
+    map.addSource("route", { type: "geojson", data: empty });
+    map.addSource("trail", { type: "geojson", data: empty, lineMetrics: false });
+    map.addSource("aircraft", { type: "geojson", data: empty });
+    map.addSource("airports", { type: "geojson", data: empty });
+
+    map.addLayer({ id: "route-line", type: "line", source: "route",
+      paint: { "line-color": ["get", "color"], "line-width": 1.6, "line-dasharray": [2, 2.5], "line-opacity": ["get", "op"] } });
+    map.addLayer({ id: "trail-line", type: "line", source: "trail", layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": ["get", "color"], "line-width": 3, "line-opacity": 0.95 } });
+    map.addLayer({ id: "airports-dot", type: "circle", source: "airports",
+      paint: { "circle-radius": 5, "circle-color": "#0b0d12", "circle-stroke-color": "#7cc4ff", "circle-stroke-width": 2 } });
+    map.addLayer({ id: "airports-label", type: "symbol", source: "airports",
+      layout: { "text-field": ["get", "code"], "text-font": ["Open Sans Bold"], "text-size": 12, "text-offset": [0, 1.3], "text-anchor": "top" },
+      paint: { "text-color": "#cfe7ff", "text-halo-color": "#0b0d12", "text-halo-width": 1.5 } });
+    map.addLayer({ id: "sel-halo", type: "circle", source: "aircraft", filter: ["==", ["get", "sel"], 1],
+      paint: { "circle-radius": 20, "circle-color": "rgba(77,163,255,0.14)", "circle-stroke-color": "rgba(77,163,255,0.7)", "circle-stroke-width": 1.2 } });
+    map.addLayer({ id: "emg-halo", type: "circle", source: "aircraft", filter: ["==", ["get", "emg"], 1],
+      paint: { "circle-radius": 16, "circle-color": "rgba(255,77,94,0.18)", "circle-stroke-color": "rgba(255,77,94,0.8)", "circle-stroke-width": 1.2 } });
+    map.addLayer({
+      id: "aircraft-icons", type: "symbol", source: "aircraft",
+      layout: {
+        "icon-image": ["get", "icon"], "icon-size": ["interpolate", ["linear"], ["zoom"], 4, ["*", ["get", "size"], 0.55], 8, ["*", ["get", "size"], 0.8], 11, ["get", "size"]], "icon-rotate": ["get", "rot"],
+        "icon-rotation-alignment": "map", "icon-allow-overlap": true, "icon-ignore-placement": true,
+        "symbol-sort-key": ["get", "z"],
+        "text-field": ["case", ["==", ["get", "showLabel"], 1], ["get", "label"], ""],
+        "text-font": ["Open Sans Bold"], "text-size": 10.5, "text-offset": [0, 1.55], "text-anchor": "top", "text-optional": true,
+      },
+      paint: { "text-color": "#dfe6f2", "text-halo-color": "rgba(8,10,14,0.9)", "text-halo-width": 1.4 },
+    });
+
+    const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: "hover", offset: 14 });
+    map.on("mousemove", "aircraft-icons", (e) => {
+      map.getCanvas().style.cursor = "pointer";
+      const hex = e.features[0].properties.hex, a = S.ac.get(hex);
+      if (!a) return;
+      const d = a.d, alt = altOf(d);
+      hover.setLngLat(e.features[0].geometry.coordinates)
+        .setHTML(`<b>${esc(label(d))}</b> ${esc(d.t || "")}<br>${alt == null ? "—" : isGround(d) ? "GND" : alt.toLocaleString() + " ft"} · ${d.gs != null ? Math.round(d.gs) + " kt" : "—"}${d.squawk ? " · " + esc(d.squawk) : ""}`)
+        .addTo(map);
+    });
+    map.on("mouseleave", "aircraft-icons", () => { map.getCanvas().style.cursor = ""; hover.remove(); });
+    map.on("click", "aircraft-icons", (e) => { select(e.features[0].properties.hex); });
+    map.on("click", (e) => {
+      if (!map.queryRenderedFeatures(e.point, { layers: ["aircraft-icons"] }).length && S.sel) select(null);
+    });
+
+    pollGlobal();
+    setInterval(pollGlobal, 20000);
+    poll();
+    setInterval(poll, POLL_MS);
+    setInterval(animate, ANIM_MS);
+    setInterval(() => S.sel && renderDetail(false), 1000);
+    globalEmergencies();
+    setInterval(globalEmergencies, GLOBAL_EMG_MS);
+  });
+
+  let moveTimer;
+  map.on("moveend", () => {
+    localStorage.setItem("skywatch.view", JSON.stringify({ c: map.getCenter().toArray(), z: map.getZoom() }));
+    clearTimeout(moveTimer);
+    moveTimer = setTimeout(() => { if (Date.now() - S.lastFetch > 2500) poll(); }, 700);
+  });
+  map.on("dragstart", () => { if (S.follow) setFollow(false); });
+
+  // ---------------------------------------------------------------- data
+  async function api(path) {
+    const r = await fetch(path);
+    const rem = r.headers.get("X-Rate-Remaining");
+    const src = r.headers.get("X-Source");
+    if (rem) S.rate = rem;
+    if (src) S.source = src;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  }
+
+  // sources: "adsb" (adsb.lol/adsb.fi — rich, local) and "osky" (OpenSky — worldwide, sparser)
+  function ingest(list, now, { src = "adsb", snapshot = null } = {}) {
+    for (const d of list) {
+      if (!d || !d.hex) continue;
+      const hex = d.hex.toLowerCase();
+      let a = S.ac.get(hex);
+      // richer local data wins while it's fresh
+      if (src === "osky" && a && a.src === "adsb" && now - a.lastSeen < 60000) continue;
+      if (!a) { a = { d, trail: [], base: 0, lastSeen: now }; S.ac.set(hex, a); }
+      a.d = d;
+      a.src = src;
+      a.lastSeen = now;
+      if (typeof d.lat === "number") {
+        a.base = (snapshot ?? now) - (d.seen_pos || 0) * 1000;
+        const last = a.trail[a.trail.length - 1];
+        if (!last || last[0] !== d.lon || last[1] !== d.lat) a.trail.push([d.lon, d.lat, altOf(d), a.base]);
+        if (a.trail.length > 1500) a.trail.splice(0, a.trail.length - 1500);
+      }
+    }
+  }
+
+  function prune(now) {
+    for (const [hex, a] of S.ac) {
+      if (hex === S.sel) continue;
+      const maxAge = a.src === "osky" ? 420000 : 60000;
+      if (now - a.lastSeen > maxAge) S.ac.delete(hex);
+    }
+  }
+
+  // local detail feed (only when zoomed in enough for a 250 nm radius to matter)
+  async function poll() {
+    if (S.fetching || !map.getSource("aircraft")) return;
+    S.fetching = true;
+    try {
+      let list = [];
+      if (map.getZoom() >= 4.5) {
+        const c = map.getCenter();
+        const b = map.getBounds();
+        const dist = Math.min(250, Math.max(10, distNm(c.lat, c.lng, b.getNorth(), b.getEast())));
+        const data = await api(`/api/area?lat=${c.lat.toFixed(3)}&lon=${c.lng.toFixed(3)}&dist=${Math.round(dist)}`);
+        list = data.ac || data.aircraft || [];
+        ingest(list, Date.now());
+        S.capped = dist >= 250;
+      }
+      // keep the selected aircraft detailed even if it's outside the local area
+      if (S.sel && !list.some((d) => d.hex.toLowerCase() === S.sel)) {
+        try {
+          const f = await api(`/api/find?by=hex&q=${S.sel}`);
+          const got = (f.ac || f.aircraft || []).filter((d) => typeof d.lat === "number");
+          if (got.length) ingest(got, Date.now());
+        } catch {}
+      }
+      S.lastFetch = Date.now();
+      prune(S.lastFetch);
+      setStatus(true);
+    } catch (e) {
+      setStatus(false, e.message);
+    } finally {
+      S.fetching = false;
+    }
+    afterData();
+  }
+
+  // worldwide feed (OpenSky). The server shares one snapshot every 75–150 s.
+  async function pollGlobal() {
+    try {
+      const r = await fetch("/api/global");
+      S.oskyRemaining = r.headers.get("X-OpenSky-Remaining");
+      S.oskyAuth = r.headers.get("X-OpenSky-Auth") === "1";
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const j = await r.json();
+      if (j.now === S.globalNow) return;
+      S.globalNow = j.now;
+      const snap = j.now * 1000;
+      const list = j.ac.map((x) => ({
+        hex: x[0], flight: x[1], lat: x[2], lon: x[3], alt_baro: x[4] === "g" ? "ground" : x[4], gs: x[5], track: x[6],
+        baro_rate: x[7], squawk: x[8] || undefined, category: x[9] || undefined, country: x[10], seen_pos: x[11], alt_geom: x[12],
+        type: "opensky", emergency: "none",
+      }));
+      S.globalCount = list.length;
+      ingest(list, Date.now(), { src: "osky", snapshot: snap });
+      prune(Date.now());
+      setStatus(true);
+      afterData();
+    } catch (e) {
+      if (!S.ac.size) setStatus(false, e.message);
+    }
+  }
+
+  function afterData() {
+    renderList();
+    renderBanner();
+    if (S.sel) renderDetail(true);
+    animate(true);
+  }
+
+  async function globalEmergencies() {
+    try {
+      const f = await api(`/api/find?by=sqk&q=7700`);
+      S.globalEmg = (f.ac || f.aircraft || []).filter((d) => typeof d.lat === "number");
+      renderBanner();
+    } catch {}
+  }
+
+  function setStatus(ok, msg) {
+    const el = $("st-status").parentElement;
+    el.classList.toggle("ok", ok);
+    el.classList.toggle("err", !ok);
+    $("st-status").textContent = ok ? "Live" : "Offline";
+    if (!ok) toast(`Couldn't reach flight data (${msg}). Retrying…`);
+  }
+
+  // ---------------------------------------------------------------- filtering
+  function passes(d) {
+    const f = S.filters;
+    if (f.has("airborne") && isGround(d)) return false;
+    if (f.has("mil") && !isMil(d)) return false;
+    if (f.has("emg") && !isEmg(d)) return false;
+    if (f.has("heli") && !isHeli(d)) return false;
+    if (S.query) {
+      const q = S.query;
+      const hay = `${callsign(d)} ${d.r || ""} ${d.hex} ${d.t || ""} ${d.squawk || ""} ${d.desc || ""} ${d.ownOp || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function position(a, now) {
+    const d = a.d;
+    if (typeof d.lat !== "number") return null;
+    let lon = d.lon, lat = d.lat;
+    if (!isGround(d) && d.gs > 30 && typeof d.track === "number") {
+      const cap = a.src === "osky" ? 300 : MAX_EXTRAP_S;
+      const dt = Math.min(cap, Math.max(0, (now - a.base) / 1000));
+      const nm = (d.gs * dt) / 3600;
+      lat += (nm * Math.cos(rad(d.track))) / 60;
+      lon += (nm * Math.sin(rad(d.track))) / (60 * Math.cos(rad(lat)));
+    }
+    return [lon, lat];
+  }
+
+  // padded viewport test that copes with the antimeridian
+  function viewTester(pad = 0.25) {
+    if (map.getZoom() < 2.2) return () => true;
+    const b = map.getBounds();
+    const w = b.getWest(), e = b.getEast(), sLat = b.getSouth(), nLat = b.getNorth();
+    const px = (e - w) * pad, py = (nLat - sLat) * pad;
+    const W = w - px, E = e + px, S_ = sLat - py, N = nLat + py;
+    return (lon, lat) => lat >= S_ && lat <= N && ((lon >= W && lon <= E) || (lon + 360 >= W && lon + 360 <= E) || (lon - 360 >= W && lon - 360 <= E));
+  }
+
+  // ---------------------------------------------------------------- render: map
+  let lastAnim = 0;
+  function animate(force) {
+    const src = map.getSource && map.getSource("aircraft");
+    if (!src) return;
+    const now = Date.now();
+    // thousands of aircraft on screen → redraw less often
+    const every = S.shown > 4000 ? 1500 : S.shown > 1500 ? 700 : ANIM_MS;
+    if (force !== true && now - lastAnim < every - 20) return;
+    lastAnim = now;
+    const showLabels = S.labels && map.getZoom() >= 6.5;
+    const inView = viewTester();
+    const feats = [];
+    for (const [hex, a] of S.ac) {
+      const d = a.d;
+      const sel = hex === S.sel;
+      if (!sel && !passes(d)) continue;
+      const p = position(a, now);
+      if (!p) continue;
+      if (sel) a.pos = p;
+      else if (!inView(p[0], p[1])) continue;
+      const shape = shapeOf(d);
+      const key = sel ? "sel" : colorKey(d);
+      feats.push({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: p },
+        properties: {
+          hex, icon: `${shape}|${key}`, rot: d.track ?? d.true_heading ?? 0, size: sizeOf(d) * (sel ? 1.15 : 1),
+          label: label(d), showLabel: showLabels || sel ? 1 : 0, sel: sel ? 1 : 0, emg: isEmg(d) ? 1 : 0,
+          z: sel ? 1e6 : isEmg(d) ? 1e5 : altOf(d) || 0,
+        },
+      });
+    }
+    S.shown = feats.length;
+    src.setData({ type: "FeatureCollection", features: feats });
+
+    if (S.sel) {
+      const a = S.ac.get(S.sel);
+      if (a?.pos) {
+        renderTrail(a);
+        if (S.follow) map.easeTo({ center: a.pos, duration: Math.min(every, 600), easing: (t) => t });
+      }
+    }
+  }
+
+  // full path: OpenSky track since takeoff + whatever we've seen live since
+  function fullTrail(a) {
+    const hist = a.hist || [];
+    const histEnd = hist.length ? hist[hist.length - 1][3] : 0;
+    return hist.concat(a.trail.filter((p) => p[3] > histEnd));
+  }
+
+  function renderTrail(a) {
+    const pts = fullTrail(a);
+    if (a.pos) pts.push([a.pos[0], a.pos[1], altOf(a.d), Date.now()]);
+    const feats = [];
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1], p1 = pts[i];
+      let lon1 = p1[0];
+      while (lon1 - p0[0] > 180) lon1 -= 360;
+      while (lon1 - p0[0] < -180) lon1 += 360;
+      feats.push({ type: "Feature", properties: { color: altColor(p1[2]) },
+        geometry: { type: "LineString", coordinates: [[p0[0], p0[1]], [lon1, p1[1]]] } });
+    }
+    map.getSource("trail").setData({ type: "FeatureCollection", features: feats });
+  }
+
+  function clearSelectionLayers() {
+    for (const id of ["trail", "route", "airports"]) map.getSource(id)?.setData(empty);
+  }
+
+  // ---------------------------------------------------------------- render: list
+  function sortedVisible() {
+    const c = map.getCenter();
+    const b = map.getBounds();
+    const rows = [];
+    for (const [hex, a] of S.ac) {
+      const d = a.d;
+      if (typeof d.lat !== "number" || !passes(d)) continue;
+      if (!b.contains([d.lon, d.lat])) continue;
+      rows.push({ hex, d, dist: distNm(c.lat, c.lng, d.lat, d.lon) });
+    }
+    const k = S.sort;
+    rows.sort((x, y) => {
+      if (isEmg(x.d) !== isEmg(y.d)) return isEmg(x.d) ? -1 : 1;
+      if (k === "alt") return (altOf(y.d) ?? -1) - (altOf(x.d) ?? -1);
+      if (k === "spd") return (y.d.gs ?? -1) - (x.d.gs ?? -1);
+      if (k === "dist") return x.dist - y.dist;
+      return label(x.d).localeCompare(label(y.d));
+    });
+    return rows;
+  }
+
+  function rowHtml(hex, d) {
+    const alt = altOf(d);
+    const altTxt = alt == null ? "—" : isGround(d) ? "GND" : alt >= 18000 ? "FL" + String(Math.round(alt / 100)).padStart(3, "0") : alt.toLocaleString() + " ft";
+    const sub = [d.t, d.r, d.desc && !d.t ? d.desc : null].filter(Boolean).join(" · ") || d.hex.toUpperCase();
+    const tags = [
+      isEmg(d) ? `<span class="tag emg">${esc(d.squawk || "EMG")}</span>` : "",
+      isMil(d) ? `<span class="tag mil">MIL</span>` : "",
+      !isEmg(d) && d.squawk ? `<span class="tag sq">${esc(d.squawk)}</span>` : "",
+    ].join("");
+    return `<div class="row${hex === S.sel ? " sel" : ""}" data-hex="${hex}">
+      <div class="dot" style="background:${isEmg(d) ? "var(--emg)" : altColor(alt)}"></div>
+      <div><div class="cs">${esc(label(d))}${tags}</div><div class="sub">${esc(sub)}</div></div>
+      <div class="num"><div class="alt">${altTxt}</div><div class="spd">${d.gs != null ? Math.round(d.gs) + " kt" : ""}</div></div>
+    </div>`;
+  }
+
+  function renderList() {
+    const list = $("list");
+    let rows, foot;
+    if (S.tab === "results") {
+      rows = S.results.map((d) => ({ hex: d.hex.toLowerCase(), d }));
+      list.innerHTML = rows.length ? rows.map((r) => rowHtml(r.hex, r.d)).join("")
+        : `<div class="empty">Press <b>Enter</b> in the search bar to look up any aircraft worldwide by callsign, registration, ICAO hex or 4-digit squawk.</div>`;
+      foot = `${rows.length} result${rows.length === 1 ? "" : "s"} worldwide`;
+    } else {
+      rows = sortedVisible();
+      const shown = rows.slice(0, 250);
+      list.innerHTML = shown.length ? shown.map((r) => rowHtml(r.hex, r.d)).join("")
+        : `<div class="empty">${S.ac.size ? "No aircraft match these filters here." : "Loading aircraft…"}</div>`;
+      foot = rows.length > 250 ? `Showing 250 of ${rows.length}` : `${rows.length} aircraft`;
+    }
+    // header stats: everything inside the map bounds, ignoring list filters
+    const b = map.getBounds();
+    let n = 0, mil = 0, emg = 0;
+    for (const { d } of S.ac.values()) {
+      if (typeof d.lat !== "number" || !b.contains([d.lon, d.lat])) continue;
+      n++; if (isMil(d)) mil++; if (isEmg(d)) emg++;
+    }
+    $("st-world").textContent = S.ac.size.toLocaleString();
+    $("st-count").textContent = n.toLocaleString();
+    $("st-mil").textContent = mil;
+    $("st-emg").textContent = emg;
+    $("st-emg-wrap").classList.toggle("on", emg > 0);
+    const meta = [
+      map.getZoom() >= 4.5 && S.source ? `${S.source}${S.rate ? ` ${S.rate}` : ""}` : null,
+      S.oskyRemaining ? `OpenSky ${S.oskyRemaining}` : "OpenSky",
+    ].filter(Boolean).join(" · ");
+    $("list-foot").innerHTML = `<span>${foot}</span><span>${esc(meta)}</span>`;
+  }
+
+  $("list").addEventListener("click", (e) => {
+    const row = e.target.closest(".row");
+    if (!row) return;
+    const hex = row.dataset.hex;
+    if (S.tab === "results") {
+      const d = S.results.find((x) => x.hex.toLowerCase() === hex);
+      if (d) ingest([d], Date.now());
+    }
+    select(hex, true);
+  });
+
+  // ---------------------------------------------------------------- emergency banner
+  function renderBanner() {
+    const seen = new Set(), items = [];
+    for (const [hex, a] of S.ac) if (isEmg(a.d) && typeof a.d.lat === "number") { seen.add(hex); items.push(a.d); }
+    for (const d of S.globalEmg) if (!seen.has(d.hex.toLowerCase())) items.push(d);
+    const el = $("emg-banner");
+    el.classList.toggle("hidden", !items.length);
+    el.innerHTML = items.slice(0, 6).map((d) => {
+      const info = squawkInfo(d.squawk);
+      return `<div class="emg-pill" data-hex="${d.hex.toLowerCase()}">⚠ <b>${esc(d.squawk || "EMG")}</b> ${esc(label(d))} · ${esc(info?.name || d.emergency || "Emergency")}</div>`;
+    }).join("");
+  }
+  $("emg-banner").addEventListener("click", (e) => {
+    const p = e.target.closest(".emg-pill");
+    if (!p) return;
+    const hex = p.dataset.hex;
+    const g = S.globalEmg.find((d) => d.hex.toLowerCase() === hex);
+    if (g && !S.ac.has(hex)) ingest([g], Date.now());
+    select(hex, true);
+  });
+
+  // ---------------------------------------------------------------- selection + details
+  function select(hex, fly = false) {
+    S.sel = hex;
+    document.body.classList.toggle("has-detail", !!hex);
+    $("detail").classList.toggle("hidden", !hex);
+    if (!hex) { setFollow(false); clearSelectionLayers(); animate(); renderList(); return; }
+    const a = S.ac.get(hex);
+    if (fly && a && typeof a.d.lat === "number") {
+      map.flyTo({ center: [a.d.lon, a.d.lat], zoom: Math.max(map.getZoom(), 7.5), speed: 1.6 });
+    }
+    clearSelectionLayers();
+    renderDetail(true);
+    animate();
+    renderList();
+  }
+
+  function setFollow(on) {
+    S.follow = on;
+    $("btn-follow").classList.toggle("on", on);
+    $("btn-follow").textContent = on ? "Following" : "Follow";
+  }
+
+  const fmt = {
+    n: (v, unit = "", dp = 0) => (v == null || Number.isNaN(v) ? "—" : `${Number(v).toLocaleString(undefined, { maximumFractionDigits: dp, minimumFractionDigits: dp })}${unit}`),
+    ago: (s) => (s == null ? "—" : s < 1 ? "now" : s < 60 ? `${Math.round(s)}s ago` : `${Math.round(s / 60)}m ago`),
+    dur: (h) => { const m = Math.round(h * 60); return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`; },
+  };
+  const cell = (lbl, val, cls = "") => `<div class="cell ${cls}"><label>${lbl}</label><div>${val}</div></div>`;
+
+  function renderDetail(full) {
+    const a = S.ac.get(S.sel);
+    if (!a) return;
+    const d = a.d;
+    const alt = altOf(d);
+    const now = Date.now();
+    const sinceFetch = (now - a.lastSeen) / 1000;
+
+    $("d-callsign").textContent = label(d);
+    // squawk badge
+    const sq = d.squawk || "----";
+    const info = squawkInfo(d.squawk);
+    const sqEl = $("d-squawk");
+    sqEl.className = "squawk" + (isEmg(d) ? " emg" : info?.level === "warn" ? " warn" : "");
+    sqEl.querySelector(".sq-code").textContent = sq;
+    const mean = $("d-sqmeaning");
+    if (info || (d.emergency && d.emergency !== "none")) {
+      mean.className = "sq-meaning " + (isEmg(d) ? "emg" : info?.level || "");
+      mean.innerHTML = info ? `<b>${esc(sq)} · ${esc(info.name)}</b>${esc(info.desc)}` : `<b>Emergency: ${esc(d.emergency)}</b>Transponder is broadcasting an emergency status.`;
+    } else {
+      mean.className = "sq-meaning hidden";
+    }
+
+    // flight grid
+    const vr = d.baro_rate ?? d.geom_rate;
+    const vrTxt = vr == null ? "—" : `<span class="${vr > 64 ? "up" : vr < -64 ? "down" : ""}">${vr > 64 ? "↑" : vr < -64 ? "↓" : ""} ${fmt.n(Math.abs(vr))}</span> <small>fpm</small>`;
+    $("g-flight").innerHTML = [
+      cell("Altitude", isGround(d) ? "Ground" : alt == null ? "—" : `${fmt.n(alt)} <small>ft</small>`),
+      cell("Ground speed", d.gs == null ? "—" : `${fmt.n(d.gs)} <small>kt</small>`),
+      cell("Track", d.track == null ? "—" : `${fmt.n(d.track)}°`),
+      cell("Vertical", vrTxt),
+      cell("GPS altitude", d.alt_geom == null ? "—" : `${fmt.n(d.alt_geom)} <small>ft</small>`),
+      cell("Speed", d.gs == null ? "—" : `${fmt.n(d.gs * 1.852)} <small>km/h</small>`),
+      cell("Position", a.pos ? `${a.pos[1].toFixed(4)}, ${a.pos[0].toFixed(4)}` : "—", "wide2"),
+      cell("Updated", fmt.ago((d.seen ?? 0) + sinceFetch)),
+    ].join("");
+
+    // air data / autopilot
+    const navAlt = d.nav_altitude_mcp ?? d.nav_altitude_fms;
+    const modes = Array.isArray(d.nav_modes) && d.nav_modes.length ? d.nav_modes.map((m) => m.toUpperCase()).join(" ") : "—";
+    $("g-air").innerHTML = [
+      cell("Selected alt", navAlt == null ? "—" : `${fmt.n(navAlt)} <small>ft</small>`),
+      cell("Selected hdg", d.nav_heading == null ? "—" : `${fmt.n(d.nav_heading)}°`),
+      cell("QNH", d.nav_qnh == null ? "—" : `${fmt.n(d.nav_qnh, "", 1)} <small>hPa</small>`),
+      cell("IAS", d.ias == null ? "—" : `${fmt.n(d.ias)} <small>kt</small>`),
+      cell("TAS", d.tas == null ? "—" : `${fmt.n(d.tas)} <small>kt</small>`),
+      cell("Mach", d.mach == null ? "—" : fmt.n(d.mach, "", 3)),
+      cell("Wind", d.wd == null ? "—" : `${fmt.n(d.wd)}° / ${fmt.n(d.ws)} <small>kt</small>`),
+      cell("OAT / TAT", d.oat == null ? "—" : `${fmt.n(d.oat)}° / ${fmt.n(d.tat)}°`),
+      cell("Roll", d.roll == null ? "—" : `${fmt.n(d.roll, "°", 1)}`),
+      cell("AP modes", esc(modes), "wide"),
+    ].join("");
+
+    // aircraft
+    const ex = S.acftCache.get(d.hex);
+    $("g-acft").innerHTML = [
+      cell("Registration", esc(d.r || ex?.registration || "—")),
+      cell("Type", esc(d.t || ex?.icao_type || "—")),
+      cell("Year", esc(d.year || "—")),
+      cell("Model", esc(d.desc || (ex ? `${ex.manufacturer || ""} ${ex.type || ""}`.trim() : "") || "—"), "wide"),
+      cell("Operator / owner", esc(d.ownOp || ex?.registered_owner || "—"), "wide2"),
+      cell("Country", esc(ex?.registered_owner_country_name || d.country || "—")),
+      cell("Category", esc(d.category ? `${d.category} · ${CATEGORIES[d.category] || ""}` : "—"), "wide"),
+    ].join("");
+
+    // transponder
+    const flags = [isMil(d) && "Military", d.dbFlags & 2 && "Interesting", d.dbFlags & 4 && "PIA", d.dbFlags & 8 && "LADD"].filter(Boolean).join(", ") || "—";
+    $("g-xpdr").innerHTML = [
+      cell("ICAO hex", esc(d.hex.toUpperCase())),
+      cell("Squawk", esc(d.squawk || "—")),
+      cell("Emergency", esc(d.emergency && d.emergency !== "none" ? d.emergency : "None")),
+      cell("Source", esc(SOURCES[d.type] || d.type || "—"), "wide2"),
+      cell("Signal", d.rssi == null ? "—" : `${fmt.n(d.rssi, "", 1)} <small>dBFS</small>`),
+      cell("Messages", fmt.n(d.messages)),
+      cell("NIC / NACp", `${d.nic ?? "—"} / ${d.nac_p ?? "—"}`),
+      cell("ADS-B ver.", d.version ?? "—"),
+      cell("Flags", esc(flags), "wide"),
+    ].join("");
+
+    $("btn-ext").href = `https://globe.adsb.lol/?icao=${d.hex.replace("~", "")}`;
+    renderProfile(a);
+    renderRoute(a);
+    renderHistory(a);
+
+    if (full) {
+      loadRoute(d);
+      loadPhoto(d);
+      loadAircraftInfo(d);
+      loadHistory(d);
+    }
+  }
+
+  // ---------------------------------------------------------------- flight history
+  const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const dayLabel = (t) => {
+    const d = new Date(t), today = new Date();
+    const y = new Date(); y.setDate(today.getDate() - 1);
+    if (d.toDateString() === today.toDateString()) return "Today";
+    if (d.toDateString() === y.toDateString()) return "Yesterday";
+    return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  };
+  function fmtAlt(a) {
+    if (a == null) return "—";
+    return a >= 18000 ? "FL" + String(Math.round(a / 100)).padStart(3, "0") : `${Math.round(a).toLocaleString()} ft`;
+  }
+
+  async function loadHistory(d) {
+    const hex = d.hex.replace("~", "").toLowerCase();
+    const a = S.ac.get(d.hex.toLowerCase());
+    if (!a || a.histLoaded) return;
+    a.histLoaded = true;
+    a.histState = "loading";
+    const [trk, flt] = await Promise.allSettled([api(`/api/track?hex=${hex}`), api(`/api/flights?hex=${hex}`)]);
+    if (trk.status === "fulfilled" && Array.isArray(trk.value.path) && trk.value.path.length > 1) {
+      let path = trk.value.path.filter((p) => p[1] != null && p[2] != null);
+      // OpenSky sometimes prefixes the path with a stale airborne fix; drop leading high points before a ground/low point
+      const lowIdx = path.findIndex((p, i) => i < 12 && (p[5] || (p[3] ?? 99999) < 150));
+      if (lowIdx > 0 && path.slice(0, lowIdx).every((p) => (p[3] ?? 0) > 1500)) path = path.slice(lowIdx);
+      a.hist = path.map((p) => [p[2], p[1], p[5] ? 0 : p[3] == null ? null : Math.round(p[3] * 3.28084), p[0] * 1000, !!p[5]]);
+    }
+    a.flights = flt.status === "fulfilled" ? flt.value : null;
+    a.histState = "done";
+    if (S.sel === d.hex.toLowerCase()) { renderDetail(false); animate(true); }
+  }
+
+  // derive takeoff / cruise / step climbs / descent from the altitude series
+  function flightEvents(pts, startsLow) {
+    const ev = [];
+    if (pts.length < 2) return ev;
+    if (startsLow) {
+      const to = pts.find((p) => !p[4] && (p[2] ?? 0) > 300) || pts[1];
+      ev.push({ t: to[3], icon: "↗", text: "Takeoff" });
+    } else {
+      ev.push({ t: pts[0][3], icon: "◉", text: `First tracked at ${fmtAlt(pts[0][2])}` });
+    }
+    // level segments: ≥ 8 min within ±400 ft, above 8,000 ft
+    const levels = [];
+    let i = 0;
+    while (i < pts.length) {
+      const base = pts[i][2];
+      if (base == null || base < 8000) { i++; continue; }
+      let j = i;
+      while (j + 1 < pts.length && pts[j + 1][2] != null && Math.abs(pts[j + 1][2] - base) <= 400) j++;
+      if (pts[j][3] - pts[i][3] >= 8 * 60000) {
+        const alt = Math.round(base / 1000) * 1000;
+        const prev = levels[levels.length - 1];
+        if (!prev || Math.abs(prev.alt - alt) >= 1000) levels.push({ t: pts[i][3], alt, end: pts[j][3] });
+        else prev.end = pts[j][3];
+        i = j + 1;
+      } else i++;
+    }
+    levels.forEach((L, k) => {
+      if (k === 0) ev.push({ t: L.t, icon: "━", text: `Reached cruise ${fmtAlt(L.alt)}` });
+      else {
+        const up = L.alt > levels[k - 1].alt;
+        ev.push({ t: L.t, icon: up ? "⤴" : "⤵", text: `${up ? "Step climb" : "Descended"} to ${fmtAlt(L.alt)}` });
+      }
+    });
+    const last = pts[pts.length - 1];
+    const top = levels[levels.length - 1];
+    if (top && last[2] != null && top.alt - last[2] >= 4000) ev.push({ t: top.end, icon: "↘", text: "Began descent" });
+    return ev.sort((x, y) => x.t - y.t);
+  }
+
+  function renderHistory(a) {
+    const box = $("history");
+    const now = Date.now();
+    const pts = fullTrail(a);
+    if (a.pos) pts.push([a.pos[0], a.pos[1], altOf(a.d), now, isGround(a.d)]);
+    const valid = pts.filter((p) => p[2] != null);
+
+    let dist = 0;
+    for (let i = 1; i < pts.length; i++) dist += distNm(pts[i - 1][1], pts[i - 1][0], pts[i][1], pts[i][0]);
+    const t0 = pts[0]?.[3];
+    const hrs = t0 ? (now - t0) / 3600000 : 0;
+    const maxAlt = valid.length ? Math.max(...valid.map((p) => p[2])) : null;
+    const startsLow = !!(a.hist?.length && (a.hist[0][4] || (a.hist[0][2] ?? 99999) < 1500));
+    const day = t0 ? dayLabel(t0) : "";
+    const sum = [
+      cell(startsLow ? "Departed" : "Tracked since", t0 ? `${hhmm(t0)}${day !== "Today" ? ` <small>${esc(day)}</small>` : ""}` : "—"),
+      cell(startsLow ? "Time aloft" : "Watched for", t0 ? fmt.dur(hrs) : "—"),
+      cell("Distance", dist ? `${fmt.n(dist)} <small>nm</small>` : "—"),
+      cell("Max altitude", fmtAlt(maxAlt)),
+      cell("Avg speed", hrs > 0.05 ? `${fmt.n(dist / hrs)} <small>kt</small>` : "—"),
+      cell("Track points", fmt.n(pts.length)),
+    ].join("");
+
+    const ev = flightEvents(pts, startsLow);
+    const nowTxt = isGround(a.d) ? "On ground" : `Now at ${fmtAlt(altOf(a.d))}`;
+    const timeline = ev.length
+      ? `<div class="timeline">${ev.map((e) => `<div class="tl-row"><span class="tl-ic">${e.icon}</span><span class="tl-tx">${esc(e.text)}</span><span class="tl-t">${hhmm(e.t)}</span></div>`).join("")}
+         <div class="tl-row now"><span class="tl-ic">✈</span><span class="tl-tx">${esc(nowTxt)}</span><span class="tl-t">${hhmm(now)}</span></div></div>`
+      : `<div class="hist-note">${a.histState === "loading" ? "Loading flight path…" : "No path from takeoff on record. The trail builds while you watch."}</div>`;
+
+    let past;
+    const f = a.flights;
+    if (f && f.auth === false) {
+      past = `<div class="hist-note">Past flights need a free <a href="https://opensky-network.org/my-opensky/account" target="_blank" rel="noopener">OpenSky account</a>. Save its API client as <code>credentials.json</code> next to <code>server.py</code>, then restart the server.</div>`;
+    } else if (f && f.flights?.length) {
+      const rows = [...f.flights].sort((x, y) => y.firstSeen - x.firstSeen).slice(0, 12);
+      past = `<div class="past">${rows.map((r) => `<div class="past-row">
+          <div class="past-cs">${esc((r.callsign || "").trim() || "—")}</div>
+          <div class="past-rt">${esc(r.estDepartureAirport || "????")} <span>→</span> ${esc(r.estArrivalAirport || "????")}</div>
+          <div class="past-t">${esc(dayLabel(r.firstSeen * 1000))} · ${hhmm(r.firstSeen * 1000)}–${hhmm(r.lastSeen * 1000)} · ${fmt.dur((r.lastSeen - r.firstSeen) / 3600)}</div>
+        </div>`).join("")}</div>`;
+    } else if (f && f.auth) {
+      past = `<div class="hist-note">No completed flights recorded in the last 7 days.</div>`;
+    } else {
+      past = `<div class="hist-note">${a.histState === "loading" ? "Loading…" : "Past flights unavailable right now."}</div>`;
+    }
+
+    box.innerHTML = `<div class="grid">${sum}</div>
+      <div class="sub-title">This flight</div>${timeline}
+      <div class="sub-title">Recent flights · last 7 days</div>${past}`;
+  }
+
+  function renderProfile(a) {
+    const cv = $("profile");
+    const w = cv.clientWidth, h = cv.clientHeight;
+    const dpr = window.devicePixelRatio || 1;
+    if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+    const g = cv.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const pts = fullTrail(a).filter((p) => p[2] != null);
+    $("profile-note").textContent = pts.length < 2 ? "· builds while you watch" : a.hist?.length ? "· since first fix" : `· last ${fmt.dur((pts[pts.length - 1][3] - pts[0][3]) / 3600000)}`;
+    if (pts.length < 2) return;
+    const t0 = pts[0][3], t1 = pts[pts.length - 1][3] || t0 + 1;
+    const maxA = Math.max(1000, ...pts.map((p) => p[2])) * 1.15;
+    const X = (t) => 6 + ((t - t0) / (t1 - t0 || 1)) * (w - 12);
+    const Y = (v) => h - 6 - (v / maxA) * (h - 14);
+    const grad = g.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, "rgba(77,163,255,0.35)");
+    grad.addColorStop(1, "rgba(77,163,255,0)");
+    g.beginPath();
+    g.moveTo(X(pts[0][3]), h);
+    for (const p of pts) g.lineTo(X(p[3]), Y(p[2]));
+    g.lineTo(X(pts[pts.length - 1][3]), h);
+    g.fillStyle = grad;
+    g.fill();
+    for (let i = 1; i < pts.length; i++) {
+      g.beginPath();
+      g.moveTo(X(pts[i - 1][3]), Y(pts[i - 1][2]));
+      g.lineTo(X(pts[i][3]), Y(pts[i][2]));
+      g.strokeStyle = altColor(pts[i][2]);
+      g.lineWidth = 2;
+      g.stroke();
+    }
+    g.fillStyle = "#8a92a3";
+    g.font = "10px JetBrains Mono";
+    g.fillText(`${Math.round(maxA / 1.15).toLocaleString()} ft`, 8, 12);
+  }
+
+  // ---------------------------------------------------------------- enrichment (route, photo, owner)
+  async function loadRoute(d) {
+    const cs = callsign(d);
+    if (!cs || S.routeCache.has(cs)) return;
+    S.routeCache.set(cs, null);
+    try {
+      const r = await api(`/api/route?callsign=${encodeURIComponent(cs)}`);
+      S.routeCache.set(cs, r?.response?.flightroute || null);
+    } catch { S.routeCache.set(cs, null); }
+    if (S.sel === d.hex.toLowerCase()) renderDetail(false);
+  }
+
+  function renderRoute(a) {
+    const d = a.d;
+    const rt = S.routeCache.get(callsign(d));
+    const airline = rt?.airline?.name;
+    $("d-airline").textContent = [airline, d.t && (d.desc || d.t)].filter(Boolean).join(" · ") || (isMil(d) ? "Military" : "Private / unknown operator");
+    const box = {
+      oc: $("r-o-code"), ocity: $("r-o-city"), dc: $("r-d-code"), dcity: $("r-d-city"), fill: $("r-fill"), plane: $("r-plane"), meta: $("r-meta"),
+    };
+    if (!rt || !a.pos) {
+      box.oc.textContent = box.dc.textContent = "—";
+      box.ocity.textContent = "Origin"; box.dcity.textContent = "Destination";
+      box.fill.style.width = "0"; box.plane.style.left = "0";
+      box.meta.textContent = callsign(d) ? (S.routeCache.has(callsign(d)) && S.routeCache.get(callsign(d)) === null ? "No route on file" : "Looking up route…") : "No callsign";
+      map.getSource("route")?.setData(empty);
+      map.getSource("airports")?.setData(empty);
+      return;
+    }
+    const o = rt.origin, de = rt.destination;
+    box.oc.textContent = o.iata_code || o.icao_code;
+    box.ocity.textContent = o.municipality || o.name;
+    box.ocity.title = o.name;
+    box.dc.textContent = de.iata_code || de.icao_code;
+    box.dcity.textContent = de.municipality || de.name;
+    box.dcity.title = de.name;
+    const [lon, lat] = a.pos;
+    const flown = distNm(o.latitude, o.longitude, lat, lon);
+    const togo = distNm(lat, lon, de.latitude, de.longitude);
+    const pct = Math.max(0, Math.min(1, flown / (flown + togo || 1)));
+    box.fill.style.width = pct * 100 + "%";
+    box.plane.style.left = pct * 100 + "%";
+    const eta = d.gs > 50 && !isGround(d) ? ` · ETA ~${fmt.dur(togo / d.gs)}` : "";
+    box.meta.textContent = `${fmt.n(flown)} nm flown · ${fmt.n(togo)} nm to go${eta}`;
+
+    const here = [lon, lat];
+    map.getSource("route")?.setData({ type: "FeatureCollection", features: [
+      { type: "Feature", properties: { color: "#7cc4ff", op: 0.35 }, geometry: { type: "LineString", coordinates: greatCircle([o.longitude, o.latitude], here) } },
+      { type: "Feature", properties: { color: "#7cc4ff", op: 0.85 }, geometry: { type: "LineString", coordinates: greatCircle(here, [de.longitude, de.latitude]) } },
+    ] });
+    map.getSource("airports")?.setData({ type: "FeatureCollection", features: [
+      { type: "Feature", properties: { code: box.oc.textContent }, geometry: { type: "Point", coordinates: [o.longitude, o.latitude] } },
+      { type: "Feature", properties: { code: box.dc.textContent }, geometry: { type: "Point", coordinates: [de.longitude, de.latitude] } },
+    ] });
+  }
+
+  async function loadPhoto(d) {
+    const hex = d.hex.replace("~", "").toLowerCase();
+    const el = $("d-photo"), credit = $("d-credit");
+    const show = (p) => {
+      if (S.sel !== d.hex.toLowerCase()) return;
+      if (p) {
+        el.style.backgroundImage = `url("${p.src}")`;
+        el.innerHTML = "";
+        credit.innerHTML = `Photo © ${esc(p.by)} · <a href="${esc(p.link)}" target="_blank" rel="noopener">planespotters.net</a>`;
+      } else {
+        el.style.backgroundImage = "";
+        el.innerHTML = `<div class="photo-empty">No photo available</div>`;
+        credit.textContent = "";
+      }
+    };
+    if (S.photoCache.has(hex)) return show(S.photoCache.get(hex));
+    show(null);
+    el.innerHTML = `<div class="photo-empty">Loading photo…</div>`;
+    let photo = null;
+    try {
+      const tryUrl = async (u) => {
+        const r = await fetch(u);
+        if (!r.ok) return null;
+        const j = await r.json();
+        const p = j.photos?.[0];
+        return p ? { src: p.thumbnail_large?.src || p.thumbnail?.src, by: p.photographer, link: p.link } : null;
+      };
+      photo = await tryUrl(`https://api.planespotters.net/pub/photos/hex/${hex}`);
+      if (!photo && d.r) photo = await tryUrl(`https://api.planespotters.net/pub/photos/reg/${encodeURIComponent(d.r)}`);
+    } catch {}
+    S.photoCache.set(hex, photo);
+    show(photo);
+  }
+
+  async function loadAircraftInfo(d) {
+    const hex = d.hex.replace("~", "").toLowerCase();
+    if (S.acftCache.has(d.hex)) return;
+    S.acftCache.set(d.hex, null);
+    try {
+      const r = await api(`/api/aircraft?hex=${hex}`);
+      S.acftCache.set(d.hex, r?.response?.aircraft || null);
+      if (S.sel === d.hex.toLowerCase()) renderDetail(false);
+    } catch {}
+  }
+
+  // ---------------------------------------------------------------- search
+  const input = $("search");
+  input.addEventListener("input", () => {
+    S.query = input.value.trim().toLowerCase();
+    if (S.tab !== "view") setTab("view");
+    renderList();
+    animate();
+  });
+  input.addEventListener("keydown", async (e) => {
+    if (e.key === "Escape") { input.value = ""; S.query = ""; input.blur(); renderList(); animate(); return; }
+    if (e.key !== "Enter") return;
+    const q = input.value.trim().replace(/\s+/g, "");
+    if (!q) return;
+    const lookups = [];
+    if (/^[0-7]{4}$/.test(q)) lookups.push(["sqk", q]);
+    else {
+      if (/^~?[0-9a-f]{6}$/i.test(q)) lookups.push(["hex", q]);
+      if (/^[a-z0-9]{2,8}$/i.test(q)) lookups.push(["callsign", q]);
+      if (/^[a-z0-9-]{2,10}$/i.test(q) && (/-/.test(q) || /^N\d/i.test(q))) lookups.push(["reg", q]);
+    }
+    if (!lookups.length) return toast("Try a callsign (UAL123), registration (N12345), hex (a1b2c3) or squawk (7700).");
+    setTab("results");
+    $("list").innerHTML = `<div class="empty">Searching worldwide…</div>`;
+    const seen = new Map();
+    await Promise.all(lookups.map(async ([by, v]) => {
+      try {
+        const r = await api(`/api/find?by=${by}&q=${encodeURIComponent(v)}`);
+        for (const d of r.ac || r.aircraft || []) seen.set(d.hex.toLowerCase(), d);
+      } catch {}
+    }));
+    S.results = [...seen.values()].filter((d) => typeof d.lat === "number");
+    // search shouldn't also filter the live list
+    S.query = "";
+    renderList();
+    animate();
+    if (S.results.length === 1) {
+      ingest(S.results, Date.now());
+      select(S.results[0].hex.toLowerCase(), true);
+    } else if (!S.results.length) {
+      toast(`Nothing airborne matches “${q}” right now.`);
+    }
+  });
+
+  // ---------------------------------------------------------------- UI wiring
+  function setTab(t) {
+    S.tab = t;
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
+    renderList();
+  }
+  document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
+  document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => {
+    const f = b.dataset.filter;
+    S.filters.has(f) ? S.filters.delete(f) : S.filters.add(f);
+    b.classList.toggle("on", S.filters.has(f));
+    renderList();
+    animate();
+  }));
+  $("sort").addEventListener("change", (e) => { S.sort = e.target.value; renderList(); });
+  $("close-detail").addEventListener("click", () => select(null));
+  $("btn-follow").addEventListener("click", () => {
+    setFollow(!S.follow);
+    const a = S.ac.get(S.sel);
+    if (S.follow && a?.pos) map.flyTo({ center: a.pos, zoom: Math.max(map.getZoom(), 8) });
+  });
+  $("btn-labels").classList.add("on");
+  $("btn-labels").addEventListener("click", (e) => {
+    S.labels = !S.labels;
+    e.currentTarget.classList.toggle("on", S.labels);
+    animate();
+  });
+  $("btn-locate").addEventListener("click", () => {
+    if (!navigator.geolocation) return toast("Geolocation isn't available in this browser.");
+    navigator.geolocation.getCurrentPosition(
+      (p) => map.flyTo({ center: [p.coords.longitude, p.coords.latitude], zoom: 8.5 }),
+      () => toast("Couldn't get your location."),
+      { timeout: 8000 }
+    );
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && document.activeElement !== input) { e.preventDefault(); input.focus(); input.select(); }
+    if (e.key === "Escape" && document.activeElement !== input && S.sel) select(null);
+  });
+  map.on("moveend", () => { animate(true); if (S.tab === "view") renderList(); });
+
+  let toastTimer;
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), 3500);
+  }
+})();

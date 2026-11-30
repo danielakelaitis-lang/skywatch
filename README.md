@@ -1,0 +1,47 @@
+# Skywatch — live flight tracker
+
+Dark, map-first flight tracker built on free, keyless APIs.
+
+## Run
+
+```
+python server.py
+```
+
+Then open http://localhost:8000. Only Python 3 is needed (standard library only).
+
+## Worldwide tracking and past flights
+
+The whole world (~9,000 aircraft) comes from OpenSky. Anonymous use gets about 100 world refreshes a day (one every 150 s, roughly 4 hours of viewing). For more, and to see each aircraft's **past flights (last 7 days)**:
+
+1. Create a free account at https://opensky-network.org
+2. Go to Account → API client and create a client, then download `credentials.json`
+3. Put `credentials.json` next to `server.py` and restart. The world then refreshes every 75 s and past flights appear.
+
+When you zoom in past continent level, adsb.lol adds richer local data every 8 s: autopilot settings, aircraft type, registration and more.
+
+## Features
+
+- Live aircraft over the area you're viewing (up to a 250 nm radius), refreshed every 8 s, with motion smoothed between updates
+- Icons coloured by altitude and shaped by type (light, jet, heavy, helicopter, ground vehicle)
+- Squawk codes with plain-English meanings (7500/7600/7700 emergencies, VFR 1200/7000, SAR, firefighting, …)
+- Emergency banner for aircraft in view, plus a worldwide 7700 check every 3 minutes
+- Detail panel: photo, route (origin → destination with progress and ETA), altitude, speed, vertical rate, autopilot selected altitude/heading, QNH, IAS/TAS/Mach, wind, OAT, registration, type, operator, signal and ADS-B quality data
+- Flight history: full path and altitude profile since takeoff, departure time, time aloft, distance, max altitude, a phase timeline (takeoff, cruise, step climbs, descent), and recent flights with an OpenSky account
+- Follow mode
+- Worldwide search: press Enter to look up a callsign, registration, ICAO hex or squawk
+- Filters (airborne, military, emergency, helicopters), sorting, label toggle, and Locate me
+
+Keys: `/` focuses search, `Esc` closes the panel.
+
+## Data sources
+
+| What | Source |
+|---|---|
+| Worldwide positions, flight paths, past flights | [OpenSky Network](https://opensky-network.org) |
+| Detailed local ADS-B | [adsb.lol](https://adsb.lol) (falls back to [adsb.fi](https://adsb.fi)) |
+| Routes, owners | [adsbdb.com](https://www.adsbdb.com) |
+| Photos | [planespotters.net](https://www.planespotters.net) |
+| Basemap | CARTO Dark Matter / OpenStreetMap |
+
+These APIs are free and rate-limited. The server caches responses briefly, and the remaining request count shows at the bottom of the list.

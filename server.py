@@ -110,7 +110,7 @@ def opensky_creds():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "credentials.json")
     if os.path.exists(path):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:  # tolerate Notepad's byte-order mark
                 j = json.load(f)
             cid = j.get("clientId") or j.get("client_id")
             sec = j.get("clientSecret") or j.get("client_secret")
@@ -139,6 +139,8 @@ def opensky_token():
             return _osky["token"]
         except Exception as e:
             _osky["login_error"] = str(e)
+            if not isinstance(e, urllib.error.HTTPError):
+                _osky["down_until"] = time.time() + 300
             print("OpenSky login failed:", e, flush=True)
             return None
 
@@ -153,8 +155,14 @@ def opensky_get(path, timeout=40, anonymous=False):
 
 
 def _opensky_get(path, timeout, anonymous):
+    if os.environ.get("SKYWATCH_TEST_OPENSKY_DOWN"):  # testing: pretend OpenSky is unreachable
+        return 503, b'{"error":"test: OpenSky disabled"}'
+    if time.time() < _osky.get("down_until", 0):  # recently unreachable: fail fast instead of hanging
+        return 503, json.dumps({"error": "OpenSky unreachable from this server (retrying in a few minutes)"}).encode()
     headers = {"User-Agent": UA, "Accept": "application/json"}
     tok = None if anonymous else opensky_token()
+    if time.time() < _osky.get("down_until", 0):  # the login just timed out too
+        return 503, json.dumps({"error": "OpenSky unreachable from this server (retrying in a few minutes)"}).encode()
     if tok:
         headers["Authorization"] = "Bearer " + tok
     req = urllib.request.Request(OPENSKY + path, headers=headers)
@@ -170,6 +178,7 @@ def _opensky_get(path, timeout, anonymous):
             _osky["remaining"] = rem
         return e.code, e.read() or b"{}"
     except Exception as e:
+        _osky["down_until"] = time.time() + 300  # timeouts/connection errors: back off 5 minutes
         return 502, json.dumps({"error": str(e)}).encode()
 
 
@@ -246,7 +255,19 @@ _global = {"t": 0, "body": None, "fail_t": 0, "status": None, "error": None, "co
 
 
 def get_global():
-    """World snapshot, shared by all clients. Serves stale data if OpenSky is out of credits."""
+    """World snapshot, shared by all clients: OpenSky first, the adsb.fi sweep if OpenSky is down."""
+    status, body, cached = _get_global_opensky()
+    if status == 200 and _opensky_healthy():
+        return status, body, cached
+    sweep = world_fallback()
+    if sweep:
+        return 200, sweep, True
+    if status == 200:
+        return status, body, cached
+    return 503, json.dumps({"error": (_global["error"] or "OpenSky unavailable") + ". Building a backup world view, give it a minute or two."}).encode(), False
+
+
+def _get_global_opensky():
     with _osky["global_lock"]:
         now = time.time()
         if _global["body"] and now - _global["t"] < global_ttl():
@@ -270,6 +291,110 @@ def get_global():
         if _global["body"]:
             return 200, _global["body"], True
         return status if status >= 400 else 502, json.dumps({"error": _global["error"]}).encode(), False
+
+
+# ---------------------------------------------------------------- backup world feed
+# OpenSky often blocks cloud servers. When it fails, rebuild a world view by sweeping the busy airspace
+# with adsb.fi's free point queries (250 nm each), staying under its 1 request/second limit.
+SWEEP_REGIONS = [  # lat0, lat1, lon0, lon1
+    (15, 58, -126, -64),   # North America
+    (8, 24, -112, -60),    # Mexico, Central America, Caribbean
+    (35, 64, -12, 42),     # Europe
+    (20, 40, 28, 62),      # Middle East
+    (6, 32, 66, 92),       # India
+    (18, 46, 98, 146),     # East Asia
+    (-10, 18, 94, 126),    # Southeast Asia
+    (-40, -10, 112, 156),  # Australia
+    (-36, 6, -76, -34),    # South America
+    (-36, 6, 10, 42),      # Africa (east/south)
+    (25, 38, -18, 12),     # North Africa / Canaries
+    (58, 66, -25, 30),     # Iceland / Nordics
+]
+
+
+def _sweep_tiles():
+    tiles = []
+    for la0, la1, lo0, lo1 in SWEEP_REGIONS:
+        lat = la0 + 4
+        while lat <= la1 + 2:
+            step = 8 / max(0.35, math.cos(math.radians(lat)))
+            lon = lo0 + step / 2
+            while lon <= lo1 + step / 3:
+                tiles.append((round(lat, 2), round(((lon + 180) % 360) - 180, 2)))
+                lon += step
+            lat += 8
+    return tiles
+
+
+_sweep = {"rows": {}, "body": None, "t": 0, "wanted": 0, "running": False, "tiles": _sweep_tiles(),
+          "pass_s": None, "lock": threading.Lock()}
+
+
+def _readsb_row(a, fetched):
+    alt = a.get("alt_baro")
+    alt = "g" if alt == "ground" else (alt if isinstance(alt, (int, float)) and -1500 < alt < 75000 else None)
+    vr = a.get("baro_rate", a.get("geom_rate"))
+    flag = 1 if a.get("emergency") in EMG_STATUS else 0
+    return {"t": fetched - (a.get("seen_pos") or 0), "row": [
+        a["hex"].lower(), (a.get("flight") or "").strip(), round(a["lat"], 4), round(a["lon"], 4), alt,
+        round(a["gs"]) if a.get("gs") is not None else None, a.get("track"), vr, a.get("squawk"), a.get("category"),
+        None, 0, a.get("alt_geom"), flag]}
+
+
+def _sweep_publish():
+    now = time.time()
+    with _sweep["lock"]:
+        for hx in [h for h, v in _sweep["rows"].items() if now - v["t"] > 600]:
+            del _sweep["rows"][hx]
+        out = []
+        for v in _sweep["rows"].values():
+            r = list(v["row"])
+            r[11] = max(0, round(now - v["t"]))
+            out.append(r)
+        _sweep["body"] = json.dumps({"now": now, "ac": out, "source": "adsb.fi sweep"}, separators=(",", ":")).encode()
+        _sweep["t"] = now
+
+
+def _opensky_healthy():
+    return bool(_global["body"]) and time.time() - _global["t"] < 600
+
+
+def _sweeper():
+    while True:
+        if time.time() - _sweep["wanted"] > 180 or _opensky_healthy():
+            time.sleep(5)
+            continue
+        start = time.time()
+        for i, (lat, lon) in enumerate(_sweep["tiles"]):
+            if _opensky_healthy():
+                break
+            status, body = http_get(f"https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/250", 15)
+            fetched = time.time()
+            if status == 200:
+                try:
+                    ac = json.loads(body).get("aircraft") or json.loads(body).get("ac") or []
+                except Exception:
+                    ac = []
+                with _sweep["lock"]:
+                    for a in ac:
+                        if a.get("lat") is not None and a.get("hex"):
+                            _sweep["rows"][a["hex"].lower()] = _readsb_row(a, fetched)
+            elif status == 429:
+                time.sleep(5)
+            if i % 8 == 7:
+                _sweep_publish()
+            time.sleep(1.15)
+        _sweep_publish()
+        _sweep["pass_s"] = round(time.time() - start)
+
+
+def world_fallback():
+    """Called when OpenSky has no usable data; starts the sweeper on first use."""
+    _sweep["wanted"] = time.time()
+    if not _sweep["running"]:
+        _sweep["running"] = True
+        threading.Thread(target=_sweeper, daemon=True).start()
+    return _sweep["body"]
 
 
 # ---------------------------------------------------------------- airports: database, weather, FAA delays, live boards
@@ -312,6 +437,44 @@ def load_airports():
         print("Airport list failed to load:", e, flush=True)
     finally:
         _apt["loading"] = False
+
+
+# ---------------------------------------------------------------- runways (OurAirports: surveyed ends, width, displaced thresholds)
+RUNWAYS_CSV = "https://davidmegginson.github.io/ourairports-data/runways.csv"
+_rwy = {"cells": {}, "loaded": False, "loading": False, "lock": threading.Lock()}
+PAVED = ("ASP", "CON", "PEM", "BIT", "TAR", "PAV", "ASF", "CEM", "MAC", "HARD")
+
+
+def load_runways():
+    with _rwy["lock"]:
+        if _rwy["loaded"] or _rwy["loading"]:
+            return
+        _rwy["loading"] = True
+    try:
+        status, raw = http_get(RUNWAYS_CSV, timeout=90)
+        if status != 200:
+            raise RuntimeError(f"HTTP {status}")
+        cells, n = {}, 0
+        f = lambda v: float(v) if v not in ("", None) else None
+        for r in csv.DictReader(io.StringIO(raw.decode("utf-8", "replace"))):
+            if r["closed"] == "1":
+                continue
+            la1, lo1, la2, lo2 = f(r["le_latitude_deg"]), f(r["le_longitude_deg"]), f(r["he_latitude_deg"]), f(r["he_longitude_deg"])
+            if None in (la1, lo1, la2, lo2):
+                continue
+            surf = (r["surface"] or "").upper()
+            row = [r["airport_ident"], r["le_ident"], r["he_ident"], round(la1, 6), round(lo1, 6), round(la2, 6), round(lo2, 6),
+                   int(f(r["width_ft"]) or 100), int(f(r["le_displaced_threshold_ft"]) or 0), int(f(r["he_displaced_threshold_ft"]) or 0),
+                   1 if r["lighted"] == "1" else 0, 1 if surf.startswith(PAVED) else 0, int(f(r["length_ft"]) or 0)]
+            key = f"{math.floor((la1 + la2) / 2)}_{math.floor((lo1 + lo2) / 2)}"
+            cells.setdefault(key, []).append(row)
+            n += 1
+        _rwy.update(cells=cells, loaded=True)
+        print(f"Loaded {n} runways", flush=True)
+    except Exception as e:
+        print("Runway list failed to load:", e, flush=True)
+    finally:
+        _rwy["loading"] = False
 
 
 def find_airport(code):
@@ -672,6 +835,13 @@ class Handler(SimpleHTTPRequestHandler):
             s, b, c = cached_fetch(key, 45, lambda: (200, json.dumps(airport_traffic(a)).encode()))
             return self.send_json(s, b, c)
 
+        if name == "runways":
+            if not _rwy["loaded"]:
+                load_runways()
+            keys = [k for k in q.get("cells", "").split(",") if re.match(r"^-?\d{1,2}_-?\d{1,3}$", k)][:30]
+            out = {k: _rwy["cells"].get(k, []) for k in keys}
+            return self.send_json(200, json.dumps({"loaded": _rwy["loaded"], "cells": out}, separators=(",", ":")).encode())
+
         if name == "airport-search":
             return self.send_json(200, json.dumps(search_airports(q.get("q", ""))).encode())
 
@@ -697,10 +867,38 @@ class Handler(SimpleHTTPRequestHandler):
                     "world_age_s": int(time.time() - _global["t"]) if _global["t"] else None,
                     "last_status": _global["status"],
                     "last_error": _global["error"],
+                    "paused_for_s": max(0, int(_osky.get("down_until", 0) - time.time())),
+                },
+                "backup_world_feed": {
+                    "active": time.time() - _sweep["wanted"] < 180 and not _opensky_healthy(),
+                    "aircraft": len(_sweep["rows"]),
+                    "regions_scanned_per_pass": len(_sweep["tiles"]),
+                    "last_pass_seconds": _sweep["pass_s"],
                 },
                 "adsb": {"source": _rate["source"], "remaining": _rate["remaining"]},
             }
             return self.send_json(200, json.dumps(info, indent=2).encode())
+
+        if name == "osky-area":
+            # fresh OpenSky data for a small zoomed-in area (1 credit per call); fills gaps in adsb.lol coverage
+            try:
+                la0, lo0 = math.floor(float(q["lamin"]) * 10) / 10, math.floor(float(q["lomin"]) * 10) / 10
+                la1, lo1 = math.ceil(float(q["lamax"]) * 10) / 10, math.ceil(float(q["lomax"]) * 10) / 10
+            except (KeyError, ValueError):
+                return self.send_json(400, b'{"error":"bad bbox"}')
+            if la1 - la0 > 2.5 or lo1 - lo0 > 3.5 or la1 <= la0 or lo1 <= lo0:
+                return self.send_json(400, b'{"error":"area too large"}')
+            rem = _osky["remaining"]
+            if rem is not None and str(rem).isdigit() and int(rem) < 300:
+                return self.send_json(429, b'{"error":"saving OpenSky credits"}')
+            path = f"/states/all?extended=1&lamin={la0}&lomin={lo0}&lamax={la1}&lomax={lo1}"
+
+            def fetch():
+                st, raw = opensky_get(path, 20)
+                return (200, compact_states(raw)) if st == 200 else (st, raw)
+
+            s2, b2, c2 = cached_fetch("osky-area" + path, 20, fetch)
+            return self.send_json(s2, b2, c2)
 
         if name == "global":
             s, b, c = get_global()
@@ -723,14 +921,23 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, b'{"auth":false,"flights":[]}')
 
             def fetch_flights():
-                end = int(time.time())
-                for days in (7, 2):
-                    s, b = opensky_get(f"/flights/aircraft?icao24={hx}&begin={end - days * 86400}&end={end}", 25)
-                    if s == 404:
-                        return 200, b"[]"
-                    if s != 400:
-                        return s, b
-                return s, b
+                # OpenSky allows at most 2 UTC days per query, so ask in 2-day pieces aligned to midnight UTC
+                now = int(time.time())
+                today = now - now % 86400
+                pieces = [(today - 86400, now)] + [(today - (2 * k + 1) * 86400, today - (2 * k - 1) * 86400 - 1) for k in (1, 2, 3)]
+                found, last_err = {}, None
+                for begin, end in pieces:
+                    st, body = opensky_get(f"/flights/aircraft?icao24={hx}&begin={begin}&end={end}", 25)
+                    if st == 200:
+                        for f in json.loads(body or b"[]"):
+                            found[(f.get("firstSeen"), f.get("callsign"))] = f
+                    elif st != 404:
+                        last_err = (st, body)
+                        if st in (401, 403, 429, 502, 503):
+                            break
+                if found or not last_err:
+                    return 200, json.dumps(list(found.values())).encode()
+                return last_err
 
             s, b, c = cached_fetch("flt" + hx, 1800, fetch_flights)
             if s == 200:
@@ -766,6 +973,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=load_airports, daemon=True).start()
+    threading.Thread(target=load_runways, daemon=True).start()
     srv = ThreadingHTTPServer((os.environ.get("HOST", "0.0.0.0"), PORT), Handler)
     print(f"Flight tracker running at http://localhost:{PORT}")
     print("OpenSky:", "signed in (credentials found)" if opensky_creds() else "anonymous (add credentials.json for more)")

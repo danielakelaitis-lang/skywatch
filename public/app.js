@@ -162,6 +162,8 @@
     attributionControl: false,
     dragRotate: false,
     pitchWithRotate: false,
+    maxZoom: 17.2, // closer than this a single taxiway fills the screen
+    minZoom: 1,
   });
   map.touchZoomRotate.disableRotation();
   window.skywatchMap = map; // handy for debugging from the console
@@ -380,6 +382,7 @@
         type: "opensky", emergency: "none",
       }));
       S.globalCount = list.length;
+      S.worldSource = j.source || null;
       ingest(list, Date.now(), { src: "osky", snapshot: snap });
       prune(Date.now());
       setStatus(true);
@@ -393,6 +396,27 @@
       }
     }
   }
+
+  // when zoomed in, also pull fresh OpenSky data for just this area (the world snapshot is up to 2.5 min old)
+  async function pollLocalOsky() {
+    if (!map.getSource("aircraft") || map.getZoom() < 9.5) return;
+    const b = map.getBounds();
+    const qs = `lamin=${b.getSouth().toFixed(3)}&lomin=${b.getWest().toFixed(3)}&lamax=${b.getNorth().toFixed(3)}&lomax=${b.getEast().toFixed(3)}`;
+    try {
+      const r = await fetch(`/api/osky-area?${qs}`);
+      if (!r.ok) return;
+      const j = await r.json();
+      const list = j.ac.map((x) => ({
+        hex: x[0], flight: x[1], lat: x[2], lon: x[3], alt_baro: x[4] === "g" ? "ground" : x[4], gs: x[5], track: x[6],
+        baro_rate: x[7], squawk: x[8] || undefined, category: x[9] || undefined, country: x[10], seen_pos: x[11], alt_geom: x[12], _emgOk: x[13],
+        type: "opensky", emergency: "none",
+      }));
+      ingest(list, Date.now(), { src: "osky", snapshot: j.now * 1000 });
+      afterData();
+    } catch {}
+  }
+  setInterval(pollLocalOsky, 20000);
+  map.on("moveend", () => { clearTimeout(S.oskyMoveT); S.oskyMoveT = setTimeout(pollLocalOsky, 1200); });
 
   function afterData() {
     renderList();
@@ -583,7 +607,11 @@
       if (typeof d.lat !== "number" || !b.contains([d.lon, d.lat])) continue;
       n++; if (isMil(d)) mil++; if (isEmg(d)) emg++;
     }
-    $("st-world").textContent = S.ac.size.toLocaleString();
+    // worldwide = the world feed's own total, not just what's loaded around you
+    const worldEl = $("st-world");
+    worldEl.textContent = S.worldOk && S.globalCount ? S.globalCount.toLocaleString() : "—";
+    worldEl.parentElement.title = !S.worldOk ? "Worldwide feed unavailable right now"
+      : S.worldSource ? `Every tracked aircraft in the world (backup feed: ${S.worldSource})` : "Every tracked aircraft in the world (OpenSky)";
     $("st-count").textContent = n.toLocaleString();
     $("st-mil").textContent = mil;
     $("st-emg").textContent = emg;
@@ -624,6 +652,7 @@
 
   // ---------------------------------------------------------------- selection + details
   function select(hex, fly = false) {
+    if (typeof AM !== "undefined" && AM.hex && AM.hex !== hex) closeAcarsWindow();
     S.sel = hex;
     if (hex && typeof AP !== "undefined" && AP.code) closeAirport();
     document.body.classList.toggle("has-detail", !!hex || (typeof AP !== "undefined" && !!AP.code));
@@ -792,6 +821,7 @@
       a.acars = { error: e.message, messages: [] };
     }
     if (S.sel === d.hex.toLowerCase()) renderAcars(a);
+    if (AM.hex === d.hex.toLowerCase()) renderAcarsWindow();
   }
 
   function renderAcars(a) {
@@ -801,44 +831,107 @@
     if (j.error) { box.innerHTML = `<div class="hist-note">ACARS messages unavailable right now (${esc(j.error)}).</div>`; return; }
     const all = j.messages || [];
     const content = all.filter((m) => (m.text || m.data) && !ACARS_SYSTEM.has(m.label));
-    const list = S.acarsAll ? all : content;
     $("acars-count").textContent = all.length ? `· ${content.length} with content` : "";
     if (!all.length) {
       box.innerHTML = `<div class="hist-note">${j.found === false ? "This aircraft isn't in the ACARS network's database." : "No ACARS messages heard from this aircraft's latest flight."} Many aircraft (especially private and military) don't use ACARS, and coverage depends on volunteer receivers.</div>`;
       return;
     }
+    // just a summary here; the messages themselves live in the pop-out window
     const fl = (j.flights || [])[0];
-    const head = fl ? `<div class="ac-flight">Flight <b>${esc(fl.flight || "—")}</b> · ${esc(fl.status || "")} · first heard ${hhmm(Date.parse(fl.first))}</div>` : "";
-    const rows = list.slice(0, 80).map((m) => {
-      const t = m.t ? Date.parse(m.t) : null;
-      const body = m.text || m.data || "";
-      return `<div class="ac-msg ${ACARS_SYSTEM.has(m.label) || !body ? "sys" : ""}">
-        <div class="ac-top">
-          <span class="ac-time">${t ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—"}</span>
-          <span class="ac-dir ${m.dir}" title="${m.dir === "down" ? "Sent by the aircraft" : "Sent to the aircraft"}">${m.dir === "down" ? "↑ from aircraft" : "↓ to aircraft"}</span>
-          <span class="ac-src">${esc(m.src)}</span>
-        </div>
-        <div class="ac-label"><span class="tag sq">${esc(m.label || "—")}</span> ${esc(acarsLabel(m.label))}</div>
-        ${decodeAcars(body) ? `<div class="ac-decoded">${esc(decodeAcars(body))}</div>` : ""}
-        ${body ? `<pre class="ac-text">${esc(body)}</pre>` : ""}
-      </div>`;
-    }).join("");
-    const hidden = all.length - content.length;
-    box.innerHTML = `${head}
-      <label class="ac-toggle"><input type="checkbox" class="switch" id="acars-all" ${S.acarsAll ? "checked" : ""}/> Show system messages (${hidden} acknowledgements, link tests and status)</label>
-      ${list.length ? `<div class="ac-list">${rows}</div>` : `<div class="hist-note">No messages with content yet. Turn on system messages to see link activity.</div>`}
-      <div class="hist-note small">Raw ACARS datalink messages, received by volunteer stations and shared via airframes.io. Most are machine-to-machine and only partly readable.</div>`;
+    const latest = all[0]?.t ? Date.parse(all[0].t) : null;
+    const mins = latest ? Math.round((Date.now() - latest) / 60000) : null;
+    box.innerHTML = `<div class="ac-summary">
+        <div><b>${content.length}</b> messages with content<span> · ${all.length - content.length} system</span></div>
+        <div class="ac-sum-sub">${fl ? `Flight ${esc(fl.flight || "—")} · ` : ""}${mins != null ? `latest ${mins < 1 ? "just now" : `${mins} min ago`}` : ""}</div>
+      </div>
+      <button class="btn am-open" id="acars-open">Open ACARS messages ⤢</button>`;
   }
-  $("acars").addEventListener("change", (e) => {
-    if (e.target.id !== "acars-all") return;
-    S.acarsAll = e.target.checked;
-    const a = S.ac.get(S.sel);
-    if (a) renderAcars(a);
-  });
   $("acars").addEventListener("click", (e) => {
-    const pre = e.target.closest(".ac-text");
-    if (pre) pre.classList.toggle("open");
+    if (e.target.closest("#acars-open")) openAcarsWindow();
   });
+
+  // ---------------------------------------------------------------- ACARS pop-out window
+  const AM = { hex: null, q: "", label: "", dir: "", sys: false, timer: null };
+  function openAcarsWindow() {
+    const a = S.ac.get(S.sel);
+    if (!a) return;
+    AM.hex = S.sel; AM.q = ""; AM.label = ""; AM.dir = ""; AM.sys = !!S.acarsAll;
+    $("am-search").value = ""; $("am-dir").value = ""; $("am-sys").checked = AM.sys;
+    $("acars-modal").classList.remove("hidden");
+    renderAcarsWindow();
+    clearInterval(AM.timer);
+    AM.timer = setInterval(async () => {
+      const x = S.ac.get(AM.hex);
+      if (!x) return;
+      await loadAcars(x.d, true);
+      renderAcarsWindow();
+    }, 60000);
+    setTimeout(() => $("am-search").focus(), 50);
+  }
+  function closeAcarsWindow() {
+    AM.hex = null;
+    clearInterval(AM.timer);
+    $("acars-modal").classList.add("hidden");
+  }
+  function renderAcarsWindow() {
+    const a = S.ac.get(AM.hex);
+    if (!a) return;
+    const d = a.d, j = a.acars || { messages: [] };
+    const all = j.messages || [];
+    const fl = (j.flights || [])[0];
+    $("am-title").textContent = `ACARS · ${label(d)}`;
+    $("am-sub").textContent = [j.airframe?.tail || d.r, j.airframe?.type || d.t, fl ? `flight ${fl.flight} (${fl.status})` : null].filter(Boolean).join(" · ");
+    // label filter options with counts
+    const counts = {};
+    for (const m of all) counts[m.label || "?"] = (counts[m.label || "?"] || 0) + 1;
+    const sel = $("am-label");
+    const opts = [`<option value="">All types (${all.length})</option>`].concat(
+      Object.entries(counts).sort((x, y) => y[1] - x[1]).map(([l, n]) => `<option value="${esc(l)}">${esc(l)} · ${esc(acarsLabel(l))} (${n})</option>`));
+    sel.innerHTML = opts.join("");
+    sel.value = counts[AM.label] ? AM.label : "";
+    const q = AM.q.toLowerCase();
+    const list = all.filter((m) => {
+      const body = m.text || m.data || "";
+      if (!AM.sys && (ACARS_SYSTEM.has(m.label) || !body) && !AM.label) return false;
+      if (AM.label && (m.label || "?") !== AM.label) return false;
+      if (AM.dir && m.dir !== AM.dir) return false;
+      if (q && !(`${body} ${m.label} ${acarsLabel(m.label)} ${m.flight || ""}`.toLowerCase().includes(q))) return false;
+      return true;
+    });
+    $("am-count").textContent = `${list.length} of ${all.length} messages`;
+    $("am-updated").textContent = a.acarsT ? `updated ${Math.max(0, Math.round((Date.now() - a.acarsT) / 1000))} s ago` : "";
+    const rows = list.map((m) => {
+      const t = m.t ? new Date(Date.parse(m.t)) : null;
+      const body = m.text || m.data || "";
+      const dec = decodeAcars(body);
+      return `<tr class="${ACARS_SYSTEM.has(m.label) || !body ? "sys" : ""}">
+        <td class="am-time">${t ? t.toLocaleDateString([], { month: "short", day: "numeric" }) + "<br>" + t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—"}</td>
+        <td><span class="ac-dir ${m.dir}">${m.dir === "down" ? "↑ from aircraft" : "↓ to aircraft"}</span><div class="am-src">${esc(m.src)}${m.freq ? ` · ${esc(m.freq)} MHz` : ""}</div></td>
+        <td><span class="tag sq">${esc(m.label || "—")}</span><div class="am-lbl">${esc(acarsLabel(m.label))}</div></td>
+        <td>${dec ? `<div class="ac-decoded">${esc(dec)}</div>` : ""}${body ? `<pre class="am-text">${esc(body)}</pre>` : `<span class="am-empty">(no text)</span>`}</td>
+      </tr>`;
+    }).join("");
+    $("am-body").innerHTML = !all.length
+      ? `<div class="empty">${j.error ? `ACARS unavailable: ${esc(j.error)}` : "No ACARS messages heard for this aircraft's latest flight."}</div>`
+      : list.length ? `<table class="am-table"><thead><tr><th>Time</th><th>Direction</th><th>Type</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="empty">No messages match these filters.</div>`;
+  }
+  $("am-close").addEventListener("click", closeAcarsWindow);
+  $("acars-modal").addEventListener("click", (e) => { if (e.target.id === "acars-modal") closeAcarsWindow(); });
+  $("am-search").addEventListener("input", (e) => { AM.q = e.target.value; renderAcarsWindow(); });
+  $("am-label").addEventListener("change", (e) => { AM.label = e.target.value; renderAcarsWindow(); });
+  $("am-dir").addEventListener("change", (e) => { AM.dir = e.target.value; renderAcarsWindow(); });
+  $("am-sys").addEventListener("change", (e) => { AM.sys = e.target.checked; renderAcarsWindow(); });
+  $("am-refresh").addEventListener("click", async () => {
+    const a = S.ac.get(AM.hex);
+    if (!a) return;
+    $("am-updated").textContent = "refreshing…";
+    await loadAcars(a.d, true);
+    renderAcarsWindow();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && AM.hex) { e.stopImmediatePropagation(); closeAcarsWindow(); }
+  }, true);
 
   // ---------------------------------------------------------------- flight history
   const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -869,6 +962,7 @@
       a.hist = path.map((p) => [p[2], p[1], p[5] ? 0 : p[3] == null ? null : Math.round(p[3] * 3.28084), p[0] * 1000, !!p[5]]);
     }
     a.flights = flt.status === "fulfilled" ? flt.value : null;
+    a.flightsErr = flt.status === "rejected" ? String(flt.reason?.message || "") : null;
     a.histState = "done";
     if (S.sel === d.hex.toLowerCase()) { renderDetail(false); animate(true); }
   }
@@ -945,7 +1039,7 @@
     let past;
     const f = a.flights;
     if (f && f.auth === false) {
-      past = `<div class="hist-note">Past flights need a free <a href="https://opensky-network.org/my-opensky/account" target="_blank" rel="noopener">OpenSky account</a>. Save its API client as <code>credentials.json</code> next to <code>server.py</code>, then restart the server.</div>`;
+      past = `<div class="hist-note">This server isn't signed in to OpenSky, so past flights are off. To turn them on, give the server your OpenSky API client: a <code>credentials.json</code> file next to <code>server.py</code>, or the <code>OPENSKY_CLIENT_ID</code> and <code>OPENSKY_CLIENT_SECRET</code> settings. Then restart it.</div>`;
     } else if (f && f.flights?.length) {
       const rows = [...f.flights].sort((x, y) => y.firstSeen - x.firstSeen).slice(0, 12);
       past = `<div class="past">${rows.map((r) => `<div class="past-row">
@@ -956,7 +1050,9 @@
     } else if (f && f.auth) {
       past = `<div class="hist-note">No completed flights recorded in the last 7 days.</div>`;
     } else {
-      past = `<div class="hist-note">${a.histState === "loading" ? "Loading…" : "Past flights unavailable right now."}</div>`;
+      past = `<div class="hist-note">${a.histState === "loading" ? "Loading…"
+        : /50[23]/.test(a.flightsErr || "") ? "OpenSky can't be reached from this server right now, so past flights aren't available."
+        : "Past flights unavailable right now."}</div>`;
     }
 
     box.innerHTML = `<div class="grid">${sum}</div>
@@ -1028,7 +1124,7 @@
     if (!rt || !a.pos) {
       box.oc.textContent = box.dc.textContent = "—";
       box.ocity.textContent = "Origin"; box.dcity.textContent = "Destination";
-      box.fill.style.width = "0"; box.plane.style.left = "0";
+      box.fill.style.width = "0"; box.plane.style.left = "9px";
       box.meta.textContent = callsign(d) ? (S.routeCache.has(callsign(d)) && S.routeCache.get(callsign(d)) === null ? "No route on file" : "Looking up route…") : "No callsign";
       map.getSource("route")?.setData(empty);
       map.getSource("airports")?.setData(empty);
@@ -1046,7 +1142,7 @@
     const togo = distNm(lat, lon, de.latitude, de.longitude);
     const pct = Math.max(0, Math.min(1, flown / (flown + togo || 1)));
     box.fill.style.width = pct * 100 + "%";
-    box.plane.style.left = pct * 100 + "%";
+    box.plane.style.left = `clamp(9px, ${(pct * 100).toFixed(2)}%, calc(100% - 9px))`;
     const eta = d.gs > 50 && !isGround(d) ? ` · ETA ~${fmt.dur(togo / d.gs)}` : "";
     box.meta.textContent = `${fmt.n(flown)} nm flown · ${fmt.n(togo)} nm to go${eta}`;
 

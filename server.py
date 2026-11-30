@@ -343,7 +343,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Flight tracker running at http://localhost:{PORT}")
     print("OpenSky:", "signed in (credentials found)" if opensky_creds() else "anonymous (add credentials.json for more)")
     try:

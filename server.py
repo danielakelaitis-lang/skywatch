@@ -128,6 +128,8 @@ def opensky_token():
     with _osky["lock"]:
         if _osky["token"] and time.time() < _osky["exp"] - 60:
             return _osky["token"]
+        if time.time() < _osky.get("down_until", 0):
+            return None  # another request just found OpenSky unreachable: don't queue up more 15 s logins
         data = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": creds[0], "client_secret": creds[1]}).encode()
         req = urllib.request.Request(OPENSKY_TOKEN_URL, data=data, headers={"User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded"})
         try:
@@ -141,7 +143,9 @@ def opensky_token():
             _osky["login_error"] = str(e)
             if not isinstance(e, urllib.error.HTTPError):
                 _osky["down_until"] = time.time() + 300
-            print("OpenSky login failed:", e, flush=True)
+                print(f"OpenSky not reachable ({e}). Using the backup world feed; next try in 5 minutes.", flush=True)
+            else:
+                print(f"OpenSky sign-in was rejected (HTTP {e.code}). Check the OpenSky client ID and secret.", flush=True)
             return None
 
 
@@ -179,6 +183,7 @@ def _opensky_get(path, timeout, anonymous):
         return e.code, e.read() or b"{}"
     except Exception as e:
         _osky["down_until"] = time.time() + 300  # timeouts/connection errors: back off 5 minutes
+        print(f"OpenSky not reachable ({e}). Using the backup world feed; next try in 5 minutes.", flush=True)
         return 502, json.dumps({"error": str(e)}).encode()
 
 
@@ -287,7 +292,8 @@ def _get_global_opensky():
                 status, raw = 502, json.dumps({"error": f"bad OpenSky data: {e}"}).encode()
         err = raw[:200].decode("utf-8", "replace")
         _global.update(fail_t=time.time(), error=f"OpenSky HTTP {status}: {err}")
-        print("World feed failed:", _global["error"], flush=True)
+        if status not in (502, 503):  # unreachable is already logged once per pause by the login/request code
+            print("OpenSky world snapshot unavailable:", _global["error"], flush=True)
         if _global["body"]:
             return 200, _global["body"], True
         return status if status >= 400 else 502, json.dumps({"error": _global["error"]}).encode(), False
